@@ -1,0 +1,62 @@
+mmwave_bp: how to run it
+========================
+All paths and settings are in config.yaml (data folders, feature / model / output folders, GPU, the measurement for predict).
+Edit config.yaml once, then run the commands below from this folder. No arguments are needed.
+Any command line argument still overrides the value of config.yaml (see `python <script>.py --help`).
+Per-branch settings (10 / 20 / 30 s: readings, members, shrink, shares) are in the `durations:` block of config.yaml.
+Rules: never use GPU 0 (use cuda:N with N >= 1 in config.yaml). Add --no-progress (no tqdm bars) or --quiet (no shape lines) to any command.
+
+0. install (once)
+   pip install -r requirements.txt
+
+1. process the data   (raw ADC -> features; recordings that already have a file are skipped)
+   python process.py
+
+2. train   (train.device in config.yaml; `split:` block of config.yaml decides what python train.py does)
+   python train.py
+   split.enabled: true   train / test split: the nine networks (12 seeds) on the train people only -> outputs/split/models,
+                         read-outs fitted inside the train people (proxy networks without the test people), then the 3 test people
+                         (split.test_people) are predicted and the report is printed and saved to outputs/split/test_report.csv/.json/.md
+   split.enabled: false  trains `train.models` on ALL recordings (old behaviour)
+   Switch on the command line without editing the YAML:   python train.py --split      python train.py --no-split
+
+3. evaluate   (evaluate.mode in config.yaml: lopo = every person is held out in turn; takes hours on GPU)
+   python evaluate.py                       (leave-one-person-out by retraining)
+   python evaluate.py --split               test report of the split again from outputs/split (no training)
+   python evaluate.py --per-model           error of EVERY network of the finished LOPO run -> outputs/lopo/per_model_metrics.csv/.json
+                                            (set evaluate.mode: per-model to run it with no argument)
+   python evaluate.py --per-model --model sbp-beat-transformer-20s --duration 20 --per-member --per-person
+                                            one network, one length, its 12 members, its per-person table
+   python evaluate.py --per-model --device cpu --csv my.csv --json my.json    (extra copies of the table)
+   The first --per-model / --split call runs the stored networks on the held-out people (minutes per person) and caches the rows in
+   outputs/lopo/per_model/ (outputs/split/test_rows_*.json); later calls only read the cache (delete it to recompute).
+
+4. predict blood pressure of one measurement   (the `predict:` block of config.yaml)
+   python predict.py
+
+Optional
+--------
+process one sample, step by step (shows what every step produces):
+   python process_sample.py --list
+   python process_sample.py --session-dir <session folder> --start-s 0 --duration 10 --work-dir out/s1 --all
+   python process_sample.py --work-dir out/s1 --step 4a
+
+the 23 preprocessing steps as functions, run all or a few:
+   python preprocessing_steps.py --list
+   python preprocessing_steps.py --session-dir <session folder> --start-s 0 --duration 10 --steps 1 2 3 --out out/steps
+
+quick demo (small sizes, same code):
+   python preprocessing.py --demo
+   python train.py --all --demo
+   python evaluate.py --from-csv data/reference_predictions/v8.2_dbp_L10.csv
+
+train a single network / leave one person out:
+   python train.py --model dbp-multistream-cnn
+   python train.py --model sbp-map-cnn-distill --holdout-subject bao
+
+predict with a model you trained yourself (after train.py and train.py --readouts):
+   python predict.py --weights-dir outputs/models
+
+checks (need PYTHONPATH=<the research code folder> because they compare with the old code):
+   python verification/verify_predict.py
+   python verification/verify_process_sample.py

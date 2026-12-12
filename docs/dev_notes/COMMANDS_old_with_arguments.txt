@@ -1,0 +1,37 @@
+mmwave_bp: commands and how to run them
+Run everything from this folder. DATA = folder with the session folders, for example /home/buiducnhan/Project/mmWave/5min
+Add --no-progress (no tqdm bars) and/or --quiet (no shape lines) to any command below. GPU: never GPU 0, use --device cuda:N with N >= 1.
+
+install:
+  pip install -r requirements.txt
+
+predict (one measurement -> SBP / DBP, CPU by default):
+  python predict.py --session-dir DATA/20261105_Bao_lan1 --start-s 0 --duration 20
+  python predict.py --session Bao --data-root DATA --duration 10 --device cuda --verbose
+
+process one sample step by step:
+  python process_sample.py --list
+  python process_sample.py --session-dir DATA/20261105_Bao_lan1 --start-s 0 --duration 10 --work-dir out/s1 --all
+  python process_sample.py --work-dir out/s1 --step 4a
+
+preprocessing (training feature files, one npz per session):
+  python preprocessing.py --data DATA --out data/features
+  python preprocessing.py --data DATA --out data/features --sessions Bao Phat --overwrite
+  python preprocessing.py --data DATA --out outputs/demo/features --demo
+  python loop_features.py --data DATA --features data/features
+
+train:
+  python train.py --model dbp-multistream-cnn --device cuda:3 --data DATA
+  python train.py --all --device cuda:3 --data DATA
+  python train.py --model sbp-map-cnn-distill --holdout-subject bao --device cuda:3 --data DATA
+  python train.py --all --demo --device cuda:3 --data DATA
+
+evaluation (score prediction CSVs):
+  python evaluate.py --from-csv data/reference_predictions/v8.2_dbp_L10.csv
+  python evaluate.py --from-csv data/reference_predictions/v8.2_dbp_L10.csv --json out/scores.json
+  python evaluate.py --from-csv <member LOPO csv> --duration 20 --readings 0 -1 1 3 -3 --shrink 1.1
+
+verification (needs PYTHONPATH=/home/buiducnhan/Project/mmWave for the research code):
+  python verification/verify_predict.py
+  python verification/verify_process_sample.py
+  python verification/verify_demo.py --data DATA --device cuda:3
