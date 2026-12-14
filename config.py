@@ -130,11 +130,25 @@ _DBP_MAP = dict(family="dbp_map", target="dbp", shrink_k=1.2, steps=600, learnin
                 warmup_steps=50, head_dropout=0.5, lds_sigma=5.0, ccc_weight=0.5, channel_mask=0.4, mean_teacher_weight=1.0,
                 window_standardised=True, crop_offset=1, crop_length=5)
 
+# Feature streams and training-only reading augmentation are algorithm recipe details.
+RECIPE_INPUT = {
+    "sbp-map-cnn-distill": ((), ()), "sbp-prototype-map-distill": ((), ()), "sbp-prototype-map": ((), ()),
+    "sbp-beat-transformer-10s": ((), ()), "sbp-beat-transformer-20s": ((), ()),
+    "dbp-multistream-cnn": (("bsm", "xr_rx", "xra_rx", "hf"), ()),
+    "dbp-learned-bin-selector-cnn": (("bsm", "xr", "xra"), ()),
+    "dbp-subbin-augmented-cnn": (("bsm", "xr", "xra", "hf"), (-1, 1, 3, -3, 4, -4, 5, -5)),
+    "dbp-beat-transformer-wasserstein": ((), ()),
+}
+
 def _recipe(name, **fields) -> Recipe:
-    """A `Recipe` whose training input (window length, extra feature streams, extra training readings) comes from `train_input:` of config.yaml."""
+    """Build a fixed research recipe with its visible input duration from config.yaml."""
     train_input = settings.train_input(name)
-    return Recipe(name=name, window_seconds=train_input["window_s"], extra_streams=tuple(train_input["extra_streams"]),
-                  sub_bin_readings=tuple(train_input["extra_train_readings"]), **fields)
+    extra_streams, extra_readings = RECIPE_INPUT[name]
+    declared = settings.load().get("models", {}).get(name)
+    if declared is not None and int(declared["input_s"]) != int(train_input["window_s"]):
+        raise ValueError(f"models.{name}.input_s conflicts with its training input configuration")
+    return Recipe(name=name, window_seconds=train_input["window_s"], extra_streams=extra_streams,
+                  sub_bin_readings=extra_readings, **fields)
 
 
 RECIPES = {r.name: r for r in (
@@ -150,6 +164,40 @@ RECIPES = {r.name: r for r in (
     _recipe("dbp-subbin-augmented-cnn", internal_name="BSXaHA_dbp", extra_stream_channels=(3, 3, 3, 12), **_DBP_MAP),
     _recipe("dbp-beat-transformer-wasserstein", internal_name="RBNdm_dbp", target="dbp", wasserstein_weight=1.0, **_BEAT),
 )}
+
+def validate_config():
+    """Reject mismatches between visible YAML architecture controls and the implemented models."""
+    cfg = settings.load()
+    selected = cfg["train"].get("models", "all")
+    if selected != "all" and selected not in RECIPES:
+        raise ValueError(f"train.models must be 'all' or one of {tuple(RECIPES)}; got {selected!r}")
+    evaluate = cfg.get("evaluate", {})
+    if evaluate.get("models", "all") != "all" and evaluate["models"] not in RECIPES:
+        raise ValueError(f"evaluate.models must be 'all' or one of {tuple(RECIPES)}")
+    if evaluate.get("duration", "all") != "all" and int(evaluate["duration"]) not in settings.durations():
+        raise ValueError(f"evaluate.duration must be 'all' or one of {settings.durations()}")
+    predict = cfg.get("predict", {})
+    if predict.get("duration", "all") != "all" and int(predict["duration"]) not in settings.durations():
+        raise ValueError(f"predict.duration must be 'all' or one of {settings.durations()}")
+    visible = cfg.get("models", {})
+    if set(visible) != set(RECIPES):
+        raise ValueError(f"models must declare exactly the implemented architectures: {tuple(RECIPES)}")
+    for name, recipe in RECIPES.items():
+        entry = visible[name]
+        if int(entry["input_s"]) != recipe.window_seconds:
+            raise ValueError(f"models.{name}.input_s={entry['input_s']} conflicts with recipe input {recipe.window_seconds}s")
+        needs_teacher = recipe.distillation_weight > 0
+        if needs_teacher != ("teacher_s" in entry) or (needs_teacher and int(entry["teacher_s"]) != 30):
+            raise ValueError(f"models.{name}: teacher_s must be 30 only for distillation architectures")
+    for d in settings.durations():
+        branch = settings.duration(d)
+        for name in branch["sbp_map_members"] + [branch["sbp_beat_member"]] + branch["dbp_map_members"] + [branch["dbp_beat_member"]]:
+            if name not in {r.internal_name for r in RECIPES.values()}:
+                raise ValueError(f"ensemble duration {d} refers to unknown checkpoint {name}")
+    if len(set(tuple(settings.duration(d)["dbp_map_members"]) for d in settings.durations())) != 1:
+        raise ValueError("DBP map membership must be identical across measurement durations")
+
+validate_config()
 
 # `--demo` of preprocessing.py / loop_features.py / train.py: the SAME functions with small sizes (no separate code path).
 #   seconds / sessions / range_batches: first `seconds` of the radar step of each session, range FFT in `range_batches` frame batches

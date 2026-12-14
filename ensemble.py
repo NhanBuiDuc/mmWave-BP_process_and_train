@@ -179,7 +179,10 @@ def run_networks(features, duration_s, ensemble, device="cpu", sbp_map_readings=
     n_windows = len(features["start"])
     # ---- SBP map networks (A3 members): chest-anchored crop of the SBP map of every reading -> head -> mmHg
     readings = sbp_map_readings or tuple(cfg["readings"]["sbp_maps"])
-    for name in progress(SBP_MAP_MEMBERS[duration_s], desc="SBP map networks", unit="network", leave=False):
+    # Evaluate all deployed SBP map architectures. combine_products still selects only the
+    # configured branch members; extra outputs are used for standalone model reports.
+    standalone_sbp_maps = ("XSxikdO_sbp", "PSxikdO_sbp", "PSxi_sbp")
+    for name in progress(standalone_sbp_maps, desc="SBP map networks", unit="network", leave=False):
         cube, _, _ = fe.sbp_map_input(features, readings, ensemble.map_constants[name])
         raw[name] = map_head_predictions(ensemble.networks[name], cube).reshape(len(readings), n_windows, -1)
         say(f"[{name}] input cube {summary(x=cube)} (readings x windows, channels, bins, cells) -> {summary(head=raw[name])} (R, nW, G) mmHg")
@@ -216,6 +219,16 @@ def run_networks(features, duration_s, ensemble, device="cpu", sbp_map_readings=
                                             tuple(cfg["readings"]["sbp_beat"]), device)
     say(f"[{name}] beat tokens -> {summary(sbp_beat=raw['sbp_beat'])} (readings, nW, G) mmHg")
     raw["candidates_sbp"] = dict(index=index, fraction=fraction, weight=weight)
+    # Standalone beat outputs use each architecture's native input length. Never pad a
+    # 10-s measurement to invoke the 20-s network.
+    for standalone, token_key, beat_readings in (("RBSt_Laug_sbp", "tok10", READINGS_SBP_10S),
+                                                  ("RBS20t_sbp", "tok20", tuple(cfg["readings"]["sbp_beat"]))):
+        if token_key == "tok20" and not len(features["tok20"][0]["start"]):
+            continue
+        toks = features[token_key]
+        cidx, cfrac, cw, _ = fe.chest_candidates(toks[0]["bpl"])
+        raw[f"standalone_{standalone}"] = sbp_beat_member_value(ensemble.networks[standalone], ensemble.checkpoint_stats[standalone],
+                                                                 toks, cidx, cfrac, cw, beat_readings, device)
     return {key: (np.asarray(v, np.float64) if isinstance(v, np.ndarray) else v) for key, v in raw.items()}
 
 

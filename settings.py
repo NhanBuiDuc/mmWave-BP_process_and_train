@@ -82,13 +82,31 @@ def durations() -> tuple:
 
 
 def duration(d: int) -> dict:
-    """The branch block `durations.<d>` of the config (windows, readings, members, product constants)."""
-    return load()["durations"][int(d)]
+    """Effective branch settings: numerical recipe plus visible model membership from `ensemble:`."""
+    cfg = load()
+    branch = dict(cfg["durations"][int(d)])
+    visible = cfg.get("ensemble", {}).get(int(d))
+    if visible:
+        names = {
+            "sbp-map-cnn-distill": "XSxikdO_sbp", "sbp-prototype-map-distill": "PSxikdO_sbp",
+            "sbp-prototype-map": "PSxi_sbp", "sbp-beat-transformer-10s": "RBSt_Laug_sbp",
+            "sbp-beat-transformer-20s": "RBS20t_sbp", "dbp-multistream-cnn": "BSXaDHn_dbp",
+            "dbp-learned-bin-selector-cnn": "NXa2n_dbp", "dbp-subbin-augmented-cnn": "BSXaHA_dbp",
+            "dbp-beat-transformer-wasserstein": "RBNdm_dbp",
+        }
+        branch["sbp_map_members"] = [names[n] for n in visible["sbp_maps"]]
+        branch["sbp_beat_member"] = names[visible["sbp_beat"]]
+        dbp = cfg["ensemble"]["dbp"]
+        branch["dbp_map_members"] = [names[n] for n in dbp["maps"]]
+        branch["dbp_beat_member"] = names[dbp["beat"]]
+    return branch
 
 
 def train_input(name: str) -> dict:
-    """`train_input.<readable network name>` of the config (training window length, extra streams, extra training readings)."""
-    return load()["train_input"][name]
+    """Visible model input window; recipe details live in config.py."""
+    cfg = load()
+    visible = cfg.get("models", {}).get(name, {})
+    return {"window_s": int(visible.get("input_s", 10)), "teacher_s": visible.get("teacher_s")}
 
 
 def split() -> dict:

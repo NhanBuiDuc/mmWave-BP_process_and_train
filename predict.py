@@ -63,13 +63,13 @@ def parse_args(argv=None):
     where.add_argument("--session", help="subject name, e.g. Bao (needs --data-root)")
     ap.add_argument("--data-root", help="folder holding the session folders (with --session)")
     ap.add_argument("--start-s", type=float, default=cfg["start_s"], help="start of the measurement, s after the start of the radar step")
-    ap.add_argument("--duration", type=int, choices=(10, 20, 30), default=cfg["duration"], help="measurement length in s")
+    ap.add_argument("--duration", choices=("all", "10", "20", "30"), default=str(cfg["duration"]), help="measurement length in s")
+    ap.add_argument("--weights-source", choices=("deployed", "trained"), default=cfg.get("weights_source", "deployed"))
     ap.add_argument("--device", choices=("cpu", "cuda"), default=cfg["device"])
     ap.add_argument("--threads", type=int, default=4, help="CPU threads (torch, range FFT, beat tokens)")
     ap.add_argument("--output", choices=("text", "csv"), default="text")
     ap.add_argument("--csv-path", default="prediction.csv")
-    ap.add_argument("--weights-dir", default=str(WEIGHTS_DIR), help="folder with the 9 checkpoints, G1_ridge.npz and stats.json (default: weights/; "
-                    "e.g. outputs/models after train.py --all and train.py --readouts)")
+    ap.add_argument("--weights-dir", default=None, help="override the folder selected by --weights-source")
     ap.add_argument("--verbose", action="store_true", help="also print the member values")
     add_flags(ap)
     return ap.parse_args(argv)
@@ -86,6 +86,8 @@ def main(argv=None):
         session_dir = find_session_dir(args.data_root, args.session)
     else:                                                  # nothing given: the measurement of config.yaml (`predict:`)
         session_dir = settings.resolve(settings.load()["predict"]["session_dir"])
+    if args.weights_dir is None:
+        args.weights_dir = str(WEIGHTS_DIR if args.weights_source == "deployed" else settings.resolve(settings.split()["output"]) / "models")
     device = "cpu"
     if args.device == "cuda":
         select_gpu()
@@ -98,28 +100,30 @@ def main(argv=None):
     from utils import describe, say
 
     # ---- visible data flow: raw ADC -> readings -> features -> 9 networks -> products
-    adc, invalid = preprocessing.load_measurement(session_dir, args.start_s, args.duration)               # (n, 24576) int16, (n,) bool
-    grids = preprocessing.compute_range_grids(adc, threads=args.threads)                                  # 3 range grids
-    raw_readings, filled_readings = preprocessing.build_readings(grids, invalid)                          # 9 readings (n, 12, 18)
-    features = feature_extraction.extract_features(raw_readings, filled_readings, invalid, args.duration, device=device,
-                                                   num_threads=args.threads)
     members = ensemble.load_ensemble(args.weights_dir)
     say(f"[ensemble] {len(members.networks)} networks loaded from {Path(args.weights_dir).name}/")
-    raw = ensemble.run_networks(features, args.duration, members, device)
-    describe("network outputs", raw)
-    result = ensemble.combine_products(raw, args.duration, members)
-    say(f"[products] SBP {result['sbp']:.2f}, DBP {result['dbp']:.2f} mmHg from {len(result['members'])} member values")
-
-    print(f"SBP {result['sbp']:.2f} mmHg")
-    print(f"DBP {result['dbp']:.2f} mmHg")
-    if args.verbose:
-        print("members: " + ", ".join(f"{k} {v:.3f}" for k, v in result["members"].items()))
+    durations = (10, 20, 30) if args.duration == "all" else (int(args.duration),)
+    results = []
+    for duration in durations:
+        adc, invalid = preprocessing.load_measurement(session_dir, args.start_s, duration)
+        grids = preprocessing.compute_range_grids(adc, threads=args.threads)
+        raw_readings, filled_readings = preprocessing.build_readings(grids, invalid)
+        features = feature_extraction.extract_features(raw_readings, filled_readings, invalid, duration, device=device,
+                                                       num_threads=args.threads)
+        raw = ensemble.run_networks(features, duration, members, device)
+        describe(f"network outputs ({duration}s)", raw)
+        result = ensemble.combine_products(raw, duration, members)
+        result.update(session=session_dir.name, start_s=args.start_s)
+        results.append(result)
+        print(f"MEASUREMENT {duration}s: SBP {result['sbp']:.2f} mmHg, DBP {result['dbp']:.2f} mmHg")
+        if args.verbose:
+            print("members: " + ", ".join(f"{k} {v:.3f}" for k, v in result["members"].items()))
     if args.output == "csv":
         with open(args.csv_path, "w", newline="") as f:
             writer = csv.writer(f)
             writer.writerow(["session", "start_s", "duration_s", "sbp", "dbp"])
-            writer.writerow([session_dir.name, args.start_s, args.duration, f"{result['sbp']:.4f}", f"{result['dbp']:.4f}"])
-    return result
+            writer.writerows([r["session"], r["start_s"], r["duration_s"], f"{r['sbp']:.4f}", f"{r['dbp']:.4f}"] for r in results)
+    return results[0] if len(results) == 1 else results
 
 
 if __name__ == "__main__":

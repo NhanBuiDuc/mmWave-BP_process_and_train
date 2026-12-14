@@ -183,7 +183,8 @@ def from_csv_mode(args):
         assert {"who", "go", "seed", "p"} <= set(first), "unknown CSV format (need a product CSV or a member LOPO CSV)"
         results = []
         for path in progress(args.from_csv, desc="member CSVs", unit="csv", leave=False):
-            r = score_member_csv(path, args.duration or 10, tuple(args.readings), args.shrink)
+            duration = int(args.duration) if str(args.duration).isdigit() else 10
+            r = score_member_csv(path, duration, tuple(args.readings), args.shrink)
             results.append(r)
             echo(f"{Path(path).name}: L {args.duration or 10} s, readings {args.readings}, shrink {args.shrink}:  MAE {r['mae']:.3f}  ME {r['me']:+.2f}  "
                   f"SD {r['sd']:.2f}  -S MAE {r['mae_without_samchen']:.3f}  baseline {r['baseline_mae']:.3f}")
@@ -251,14 +252,15 @@ def per_model_mode(args):
 
     lopo = Path(args.output_dir or settings.path_of("lopo"))
     people = args.people or sorted(p.name for p in (lopo / "folds").iterdir() if (p / "DONE").exists())
-    durations = (args.duration,) if args.duration else tuple(settings.durations())
+    durations = tuple(settings.durations()) if args.duration == "all" else (int(args.duration),)
+    model = None if args.model == "all" else args.model
     rows = train.held_out_rows({p: lopo / "folds" / p for p in people}, people, lopo / "per_model", "rows_", args.data_root, tuple(settings.durations()),
                                args.device, args.features)
-    report = report_models.test_report(rows, None, args.shrink, durations, args.model)
-    person_table = report_models.model_person_rows(rows, args.model, durations, args.shrink) if args.model else None
+    report = report_models.test_report(rows, None, args.shrink, durations, model)
+    person_table = report_models.model_person_rows(rows, model, durations, args.shrink) if model else None
     echo(report_models.format_report(report, args.per_member, args.per_person, person_table))
     paths = []
-    if not (args.model or args.duration):                   # the full table is the stored result; a filtered view is only printed
+    if model is None and len(durations) == len(settings.durations()):
         paths = report_models.save_report(report, lopo, "per_model_metrics", markdown=False)
         echo(compare_with_lopo_metrics(report, lopo))
     if args.json:
@@ -289,7 +291,10 @@ def compare_with_lopo_metrics(report, lopo):
 def split_mode(args):
     """`--split`: recompute the test report of the train / test split from the files of `split.output` (no training)."""
     import train                                            # noqa: PLC0415
-    return train.split_report(args.data_root, args.device, args.features)
+    durations = tuple(settings.durations()) if args.duration == "all" else (int(args.duration),)
+    model = None if args.model == "all" else args.model
+    return train.split_report(args.data_root, args.device, args.features, model=model, durations=durations,
+                              per_member=args.per_member, per_person=args.per_person)
 
 
 # ====================================================================================================== CLI
@@ -301,12 +306,12 @@ def parse_args(argv=None):
     mode.add_argument("--lopo", action="store_true", help="leave-one-person-out by retraining (GPU, hours)")
     mode.add_argument("--per-model", action="store_true", help="error of every individual network from the finished LOPO run (no retraining)")
     mode.add_argument("--split", action="store_true", help="test report of the train / test split from `split.output` (no retraining)")
-    ap.add_argument("--model", help="(--per-model) only this network (readable name, e.g. sbp-beat-transformer-20s)")
-    ap.add_argument("--per-member", action="store_true", help="(--per-model, --split) also print the MAE of the 12 members of every network")
-    ap.add_argument("--per-person", action="store_true", help="(--per-model, --split) also print the per-person table (of --model if given)")
+    ap.add_argument("--model", default=cfg.get("models", "all"), help="(--per-model, --split) one readable network or all")
+    ap.add_argument("--per-member", action=argparse.BooleanOptionalAction, default=cfg.get("per_member", True), help="also print member metrics")
+    ap.add_argument("--per-person", action=argparse.BooleanOptionalAction, default=cfg.get("per_person", True), help="also print per-person metrics")
     ap.add_argument("--json", help="(--from-csv, --per-model) also write the metrics to this JSON file")
     ap.add_argument("--csv", help="(--per-model) also write the table to this CSV file")
-    ap.add_argument("--duration", type=int, default=None, choices=(10, 20, 30), help="(--per-model) only this measurement length; "
+    ap.add_argument("--duration", default=cfg.get("duration", "all"), choices=("all", "10", "20", "30"), help="measurement length(s); "
                     "(--from-csv, member CSV) measurement length (default 10)")
     ap.add_argument("--readings", type=int, nargs="+", default=[0, -1, 1, 3, -3], help="(--from-csv, member CSV) readings averaged")
     ap.add_argument("--shrink", type=float, default=1.0, help="(--from-csv, member CSV) q = cen + shrink * (p - cen)")
@@ -334,7 +339,8 @@ def main(argv=None):
             args.split = True
         else:
             args.lopo = True
-    if args.per_model:
+    if args.per_model or cfg["mode"] == "per-model" and not (args.split or args.lopo or args.from_csv):
+        args.per_model = True
         per_model_mode(args)
     elif args.split:
         split_mode(args)

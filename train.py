@@ -976,42 +976,59 @@ def predict_held_out(fold, held_out_person, data_root, durations=(10, 20, 30), d
     components {name: (G,) value of every member seed}: A3, sbp_beat, the SBP map networks | g1, dbp_beat, head_<DBP map network>)."""
     members = ensemble.load_ensemble(fold)
     store, labels = ds.FeatureStore(features or DEFAULT_FEATURES), ds.read_labels(data_root)
-    session = _person_sessions(labels, store, {held_out_person})[0]
-    feature_set = ds.store_features(store, session)
-    say(f"[predict {held_out_person}] session {session}: {len(feature_set['start'])} windows of 10 s, tok20 windows {len(feature_set['tok20'][0]['start'])}")
-    sbp_readings = tuple(go for go in ensemble.READINGS_SBP_10S if go in feature_set["sbp"])          # 10 s: the stored SBP map readings
-    raw = {10: ensemble.run_networks(feature_set, 10, members, str(device), sbp_map_readings=sbp_readings, with_heads=with_heads)}
-    if any(d > 10 for d in durations):
-        raw[20] = ensemble.run_networks(feature_set, 20, members, str(device))
-    label = labels.loc[session]
     rows = []
-    for duration in durations:
-        cfg = settings.duration(duration)
-        names, _ = ensemble.a3_weights(members, duration)
-        base = raw[10 if cfg["beat_window_s"] == 10 else 20]
-        for m in range(300 // duration):
-            w10 = np.arange(m * cfg["windows_10s"], (m + 1) * cfg["windows_10s"])
-            wbeat = np.arange(m * cfg["windows_10s"], m * cfg["windows_10s"] + cfg["beat_windows"])      # beat windows start at the same times
-            part = {n: base[n][:, w10] for n in names}
-            part.update(g1=base["g1"][:, w10], dbp_beat=base["dbp_beat"][w10], sbp_beat=base["sbp_beat"][:, wbeat])
-            by_seed = ensemble.member_values_by_seed(part, duration, members)
-            product = ensemble.combine_products(part, duration, members)
-            for target, first, second, shrink, share in (("sbp", "A3", "sbp_beat", ensemble.SBP_SHRINK[duration], ensemble.SBP_MAP_SHARE[duration]),
-                                                          ("dbp", "g1", "dbp_beat", ensemble.DBP_SHRINK[duration], ensemble.DBP_RIDGE_SHARE[duration])):
-                centre = members.centre[target]
-                q = centre + shrink * (share * by_seed[first] + (1 - share) * by_seed[second] - centre)             # (G,) one product per seed
-                assert abs(q.mean() - product[target]) < 1e-6, (target, q.mean(), product[target])
-                if target == "sbp":
-                    parts = {name: part[name].mean((0, 1)) for name in names}                  # every SBP map network on its own: mean over readings, windows
-                else:
-                    parts = {name: np.median(raw[10][name][:, w10], 0).mean(0) for name in raw[10] if name.startswith("head_")}   # own DBP heads (median over readings)
-                components = {first: by_seed[first], second: by_seed[second], **parts}
-                half = len(q) // 2
-                rows.append(dict(target=target, duration_s=duration, subject=held_out_person, start_s=float(m * duration), y=float(label[target]),
-                                 q=float(q.mean()), q_half_a=float(q[:half].mean()) if half else float("nan"),
-                                 q_half_b=float(q[half:].mean()) if half else float("nan"), cen=float(centre), n_seeds=len(q),
-                                 members={("G1" if first == "g1" else first): float(by_seed[first].mean()), second: float(by_seed[second].mean())},
-                                 components=components))
+    sessions = _person_sessions(labels, store, {held_out_person})
+    for session in sessions:
+        feature_set = ds.store_features(store, session)
+        say(f"[predict {held_out_person}] recording {session}: {len(feature_set['start'])} available 10-s windows")
+        if not len(feature_set["start"]):
+            continue
+        sbp_readings = tuple(go for go in ensemble.READINGS_SBP_10S if go in feature_set["sbp"])
+        raw = {10: ensemble.run_networks(feature_set, 10, members, str(device), sbp_map_readings=sbp_readings, with_heads=with_heads)}
+        if any(d > 10 for d in durations):
+            raw[20] = ensemble.run_networks(feature_set, 20, members, str(device))
+        label = labels.loc[session]
+        starts = np.asarray(feature_set["start"], float)
+        for duration in durations:
+            cfg = settings.duration(duration)
+            names, _ = ensemble.a3_weights(members, duration)
+            base = raw[10 if cfg["beat_window_s"] == 10 else 20]
+            n10 = cfg["windows_10s"]
+            # Only score complete, contiguous measurements inside this recording.
+            for first in range(0, len(starts) - n10 + 1, n10):
+                w10 = np.arange(first, first + n10)
+                if not np.allclose(starts[w10], starts[first] + 10 * np.arange(n10)):
+                    continue
+                wbeat = np.arange(first, first + cfg["beat_windows"])
+                if len(wbeat) != cfg["beat_windows"]:
+                    continue
+                start_s = float(starts[first])
+                part = {n: base[n][:, w10] for n in names}
+                part.update(g1=base["g1"][:, w10], dbp_beat=base["dbp_beat"][w10], sbp_beat=base["sbp_beat"][:, wbeat])
+                by_seed = ensemble.member_values_by_seed(part, duration, members)
+                product = ensemble.combine_products(part, duration, members)
+                for target, first_part, second, shrink, share in (("sbp", "A3", "sbp_beat", ensemble.SBP_SHRINK[duration], ensemble.SBP_MAP_SHARE[duration]),
+                                                                   ("dbp", "g1", "dbp_beat", ensemble.DBP_SHRINK[duration], ensemble.DBP_RIDGE_SHARE[duration])):
+                    centre = members.centre[target]
+                    q = centre + shrink * (share * by_seed[first_part] + (1 - share) * by_seed[second] - centre)
+                    assert abs(q.mean() - product[target]) < 1e-6, (target, q.mean(), product[target])
+                    if target == "sbp":
+                        parts = {name: np.asarray(raw[10][name][:, w10]).mean((0, 1))
+                                 for name in ("XSxikdO_sbp", "PSxikdO_sbp", "PSxi_sbp")}
+                        parts["standalone_RBSt_Laug_sbp"] = raw[10]["standalone_RBSt_Laug_sbp"][:, w10].mean((0, 1))
+                        if "standalone_RBS20t_sbp" in base:
+                            parts["standalone_RBS20t_sbp"] = base["standalone_RBS20t_sbp"][:, wbeat].mean((0, 1))
+                    else:
+                        parts = {name.removeprefix("head_"): np.median(raw[10][name][:, w10], 0).mean(0)
+                                 for name in raw[10] if name.startswith("head_")}
+                    components = {first_part: by_seed[first_part], second: by_seed[second], **parts}
+                    half = len(q) // 2
+                    rows.append(dict(target=target, duration_s=duration, subject=held_out_person, recording=session,
+                                     position=session.rsplit("__", 1)[-1] if "__" in session else "single", start_s=start_s, y=float(label[target]),
+                                     q=float(q.mean()), q_half_a=float(q[:half].mean()) if half else float("nan"),
+                                     q_half_b=float(q[half:].mean()) if half else float("nan"), cen=float(centre), n_seeds=len(q),
+                                     members={("G1" if first_part == "g1" else first_part): float(by_seed[first_part].mean()), second: float(by_seed[second].mean())},
+                                     components=components))
     return rows
 
 
@@ -1019,12 +1036,101 @@ def held_out_rows(fold_of, people, cache_dir, prefix, data_root=None, durations=
     """`predict_held_out(..., with_heads=True)` rows of `people`, each person from the folder `fold_of[person]`.  The rows of a person are kept in
     `<cache_dir>/<prefix><person>.json` (delete the file to recompute): the report is then recomputed without running a network."""
     rows = []
+    store = ds.FeatureStore(features or DEFAULT_FEATURES)
+    labels = ds.read_labels(data_root)
     for person in progress(people, desc="held-out people", unit="person"):
         cache = Path(cache_dir) / f"{prefix}{person}.json"
-        if not cache.exists():
+        meta_path = cache.with_suffix(".meta.json")
+        recording_names = _person_sessions(labels, store, {person})
+        inputs = [Path(fold_of[person]) / f"{r.internal_name}.pt" for r in RECIPES.values()]
+        inputs += [store.directory / f"{s}.npz" for s in recording_names]
+        fingerprint = dict(files=[dict(path=str(p), size=p.stat().st_size, mtime_ns=p.stat().st_mtime_ns) for p in inputs if p.exists()],
+                          durations=list(durations), recordings=recording_names, members=NUM_MEMBERS,
+                          seeds=settings.load()["train"]["seeds"], seed0=settings.load()["train"]["seed0"], split=settings.split(),
+                          branches={str(d): settings.duration(d) for d in durations})
+        valid = False
+        if cache.exists() and meta_path.exists():
+            try:
+                valid = json.loads(meta_path.read_text()) == fingerprint
+            except (OSError, json.JSONDecodeError):
+                valid = False
+        if not valid:
             report_models.save_rows(cache, predict_held_out(fold_of[person], person, data_root, durations, device, features, with_heads=True))
+            meta_path.write_text(json.dumps(fingerprint, sort_keys=True))
         rows += report_models.load_rows(cache)
     return rows
+
+
+def predict_standalone(checkpoint_dir, model_name, people, data_root=None, durations=(10, 20, 30), device="cpu", features=None):
+    """Predict one architecture from its checkpoint alone, without A3/G1 or unrelated networks.
+
+    Standalone map and 10-s beat outputs are averaged over valid native 10-s windows in each
+    measurement. The 20-s SBP beat model uses all native 20-s windows wholly inside it.
+    """
+    internal = RECIPES[model_name].internal_name
+    checkpoint_path = Path(checkpoint_dir) / f"{internal}.pt"
+    if not checkpoint_path.exists():
+        raise FileNotFoundError(f"missing checkpoint for {model_name}: {checkpoint_path}")
+    network, stats = ensemble.NETWORK_CLASSES[internal].from_checkpoint(str(checkpoint_path))
+    target = RECIPES[model_name].target
+    centre = float(stats.centre if hasattr(stats, "centre") else stats["cen"])
+    store, labels = ds.FeatureStore(features or DEFAULT_FEATURES), ds.read_labels(data_root)
+    sessions = _person_sessions(labels, store, set(people))
+    output = []
+    checkpoint = torch.load(checkpoint_path, map_location="cpu", weights_only=False)
+    constants = fe.MapInputConstants.from_checkpoint_loc(checkpoint["loc"]) if RECIPES[model_name].family != "beat" else None
+    for session in sessions:
+        feature_set = ds.store_features(store, session)
+        if RECIPES[model_name].family == "sbp_map":
+            readings = tuple(go for go in ensemble.READINGS_SBP_10S if go in feature_set["sbp"])
+            cube, _, _ = fe.sbp_map_input(feature_set, readings, constants)
+            pred = ensemble.map_head_predictions(network, cube).reshape(len(readings), len(feature_set["start"]), -1).mean(0)
+            input_s = 10
+        elif RECIPES[model_name].family == "dbp_map":
+            readings = ensemble.READINGS_ALL
+            if internal == "NXa2n_dbp":
+                cube, _, _ = fe.dbp_selector_input(feature_set, readings, constants)
+            else:
+                cube, _, _ = fe.dbp_multistream_input(feature_set, readings, constants, internal)
+            pred = network.predict_mmhg(torch.as_tensor(cube)).reshape(len(readings), len(feature_set["start"]), -1)
+            pred = np.median(pred, axis=0)
+            input_s = 10
+        elif target == "dbp":
+            tokens = feature_set["tok10"]
+            idx, frac, weight, _ = fe.chest_candidates(tokens[0]["bpl"])
+            pred = ensemble.dbp_beat_member_value(network, stats, tokens, idx, frac, weight, ensemble.READINGS_ALL, str(device))
+            input_s = 10
+        else:
+            input_s = RECIPES[model_name].window_seconds
+            token_key = "tok10" if input_s == 10 else "tok20"
+            tokens = feature_set[token_key]
+            idx, frac, weight, _ = fe.chest_candidates(tokens[0]["bpl"])
+            readings = ensemble.READINGS_SBP_10S if input_s == 10 else ensemble.READINGS_SBP_10S
+            pred = ensemble.sbp_beat_member_value(network, stats, tokens, idx, frac, weight, readings, str(device))
+            pred = pred.mean(0)
+        native_starts = np.asarray(feature_set["start"], float) if input_s == 10 else np.asarray(feature_set["tok20"][0]["start"], float)
+        base_starts = np.asarray(feature_set["start"], float)
+        for duration in durations:
+            if duration < input_s:
+                continue
+            for first in range(0, len(base_starts) - duration // 10 + 1, duration // 10):
+                start_s = float(base_starts[first])
+                end_s = start_s + duration
+                if input_s == 10:
+                    idxs = np.flatnonzero((native_starts >= start_s) & (native_starts + 10 <= end_s))
+                else:
+                    idxs = np.flatnonzero((native_starts >= start_s) & (native_starts + input_s <= end_s))
+                if not len(idxs) or not np.allclose(np.diff(native_starts[idxs]), 10):
+                    continue
+                member = np.asarray(pred[idxs]).mean(0)
+                key = ("dbp_beat" if model_name == "dbp-beat-transformer-wasserstein" else
+                       f"standalone_{internal}" if RECIPES[model_name].family == "beat" else internal)
+                output.append(dict(target=target, duration_s=duration, subject=str(labels.loc[session].subject), recording=session,
+                                   position=session.rsplit("__", 1)[-1] if "__" in session else "single", start_s=start_s,
+                                   y=float(labels.loc[session][target]), q=float(member.mean()), cen=centre, n_seeds=len(member),
+                                   q_half_a=float(member[:len(member)//2].mean()), q_half_b=float(member[len(member)//2:].mean()),
+                                   members={model_name: float(member.mean())}, components={key: member}))
+    return output
 
 
 def run_lopo(data_root, out_dir=DEFAULT_LOPO, people=None, n_seeds=NUM_MEMBERS, device="cpu", features=None, durations=(10, 20, 30),
@@ -1089,23 +1195,32 @@ def split_train_labels(labels, train_people) -> dict:
     return {t: labels[labels.subject.isin(train_people)].groupby("subject")[t].mean().to_numpy() for t in ("sbp", "dbp")}
 
 
-def split_report(data_root=None, device="cpu", features=None, log=echo):
+def split_report(data_root=None, device="cpu", features=None, log=echo, model=None, durations=None, per_member=True, per_person=True):
     """Test report of the finished split: held-out predictions of the test people (from `test_rows_<person>.json`, or computed from the checkpoints of
     `models/` when missing), tables printed and saved as `test_report.csv / .json / .md`.  Used by `train.py` and `evaluate.py --split`."""
     out = split_folder()
     labels = ds.read_labels(data_root)
     train_people, test_people = split_people(labels)
+    durations = tuple(durations or ensemble.DURATIONS_S)
     rows = held_out_rows({p: out / "models" for p in test_people}, test_people, out, "test_rows_", data_root, tuple(ensemble.DURATIONS_S), device, features)
-    report = report_models.test_report(rows, split_train_labels(labels, train_people))
-    paths = report_models.save_report(report, out, "test_report")
+    report = report_models.test_report(rows, split_train_labels(labels, train_people), durations=durations, model=model)
+    paths = report_models.save_report(report, out, "test_report" if model is None and durations == tuple(ensemble.DURATIONS_S) else "test_report_filtered")
     echo(f"Test people {test_people}; train people {train_people}")
-    echo(report_models.format_report(report, per_member=True, per_person=True))
+    persons = report_models.model_person_rows(rows, model, durations, train_labels=split_train_labels(labels, train_people)) if model else None
+    for duration in durations:
+        part = report_models.test_report(rows, split_train_labels(labels, train_people), durations=(duration,), model=model)
+        part_persons = report_models.model_person_rows(rows, model, (duration,), train_labels=split_train_labels(labels, train_people)) if model else None
+        echo(f"MEASUREMENT {duration}s\n" + report_models.format_report(part, per_member=per_member, per_person=per_person, person_table=part_persons))
     echo("saved " + ", ".join(str(p) for p in paths))
     return report
 
 
-def train_split(data_root=None, device="cpu", n_seeds=NUM_MEMBERS, features=None, log=echo):
-    """Everything of the split mode (resumable: finished networks / proxy files on disk are reused)."""
+def train_split(data_root=None, device="cpu", n_seeds=NUM_MEMBERS, features=None, log=echo, model_names=None, seed0=0, overwrite=False):
+    """Train selected networks on the split's training people; all-model runs also fit nested read-outs and report held-out results.
+
+    Existing checkpoints are reused unless overwrite is true. A selected single-network run deliberately does not fit product read-outs,
+    which require the complete deployed network set and out-of-fold proxy predictions.
+    """
     out = split_folder()
     models = out / "models"
     store, labels = ds.FeatureStore(features or DEFAULT_FEATURES), ds.read_labels(data_root)
@@ -1113,15 +1228,29 @@ def train_split(data_root=None, device="cpu", n_seeds=NUM_MEMBERS, features=None
     train_recordings, test_recordings = ds.split_recordings(settings.recordings(None if data_root is None else [data_root]), test_people)
     log(f"[split] train people {train_people}; test people {test_people}; recordings: {len(train_recordings)} train, {len(test_recordings)} test (not used)")
     dev = resolve_device(str(device))
-    for name in progress(TRAINING_ORDER, desc="split networks", unit="network"):
+    names = list(TRAINING_ORDER if model_names is None else model_names)
+    for name in progress(names, desc="split networks", unit="network"):
         internal = RECIPES[name].internal_name
-        if (models / f"{internal}.pt").exists():
+        if (models / f"{internal}.pt").exists() and not overwrite:
             continue
-        fit = train_network(name, store, labels, test_people, dev, 0, n_seeds, log=log, with_check=RECIPES[name].family == "dbp_map")    # check rows: G1 embeddings
+        fit = train_network(name, store, labels, test_people, dev, seed0, n_seeds, log=log,
+                            with_check=RECIPES[name].family == "dbp_map" and model_names is None)    # check rows: G1 embeddings
         save_fit(fit, models)
         log(f"[split] {internal}: {fit.trained.seconds:.0f} s on {gpu_name(dev)}")
         del fit
         _release_gpu()
+    if model_names is not None:
+        if len(model_names) == 1:
+            name = model_names[0]
+            native_duration = RECIPES[name].window_seconds
+            rows = predict_standalone(models, name, test_people, data_root, (native_duration,), device, features)
+            report = report_models.test_report(rows, split_train_labels(labels, train_people), durations=(native_duration,), model=name)
+            log(report_models.format_report(report, per_member=True, per_person=True, person_table=report["persons"]))
+            paths = report_models.save_report(report, out, f"test_{name}")
+            log("saved " + ", ".join(str(p) for p in paths))
+        else:
+            log(f"[split] trained {', '.join(model_names)}; individual evaluation requires selecting one architecture")
+        return None
     store.cache_blocks = True
     for tag, _, _ in LOPO_PROXIES:
         for person in progress(train_people, desc=f"proxy {tag}", unit="person"):
@@ -1170,12 +1299,15 @@ def main(argv=None):
             index, count = (int(v) for v in args.part.split("/"))
             train_pair_batch(args.lopo_proxy, args.data, args.people, (index, count), args.seeds, args.device, args.features, args.lopo_out)
         return
-    explicit = args.model or args.all or args.holdout_subject or args.demo
-    if args.split or (args.split is None and settings.split()["enabled"] and not explicit):
-        train_split(args.data, args.device, args.seeds, args.features)
+    # Resolve config selection before choosing split mode. Previously split mode ran first and ignored train.models.
+    if not (args.model or args.all) and not (args.holdout_subject or args.demo):
+        args.all = cfg["models"] == "all"
+        args.model = None if args.all else cfg["models"]
+    if args.split or (args.split is None and settings.split()["enabled"] and not (args.holdout_subject or args.demo)):
+        selected = None if args.all else [args.model]
+        train_split(args.data, args.device, args.seeds, args.features, model_names=selected, seed0=args.seed0,
+                    overwrite=bool(cfg.get("overwrite", False)))
         return
-    if not (args.model or args.all):                                   # nothing given: train.models of config.yaml
-        args.all, args.model = cfg["models"] == "all", (None if cfg["models"] == "all" else cfg["models"])
     device = resolve_device(args.device)
     recipe_changes = None
     if args.demo:
@@ -1187,6 +1319,11 @@ def main(argv=None):
     bar = progress(names, desc="networks", unit="network")
     for name in bar:
         bar.set_postfix_str(name)
+        output_dir = Path(args.out) if not args.holdout_subject else Path(args.out) / f"fold_{args.holdout_subject}"
+        checkpoint = output_dir / f"{RECIPES[name].internal_name}.pt"
+        if checkpoint.exists() and not bool(cfg.get("overwrite", False)):
+            echo(f"{name}: checkpoint exists, reuse {checkpoint}")
+            continue
         fit = train_network(name, store, labels, args.holdout_subject, device, args.seed0, args.seeds, log=echo, recipe_changes=recipe_changes)
         path = save_fit(fit, Path(args.out) if not args.holdout_subject else Path(args.out) / f"fold_{args.holdout_subject}")
         echo(f"{name}: saved {path} ({fit.trained.seconds:.0f} s on {gpu_name(device)})")

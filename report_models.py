@@ -70,7 +70,8 @@ def series_metrics(persons, y, member_q, ensemble_q):
     score = evaluate.score_predictions(persons, y, ensemble_q)
     has_s = "samchen" in set(persons)
     members = [float(evaluate.person_means(np.abs(member_q[:, g] - y), persons)[1].mean()) for g in range(member_q.shape[1])]
-    out = dict(n_people=score["n_people"], n_measurements=score["n_measurements"], mae=score["mae"], me=score["me"], sd=score["sd"],
+    out = dict(n_people=score["n_people"], n_measurements=score["n_measurements"], mae=score["mae"],
+               rmse=float(np.sqrt(np.mean((np.asarray(ensemble_q) - np.asarray(y)) ** 2))), me=score["me"], sd=score["sd"], n_members=int(member_q.shape[1]),
                mae_s=score["mae_without_samchen"] if has_s else float("nan"), member_mae_mean=float(np.mean(members)),
                member_mae_min=float(np.min(members)), member_mae_max=float(np.max(members)))
     out.update({f"member_mae_{g}": m for g, m in enumerate(members)})
@@ -110,19 +111,27 @@ def _row(section, network, internal, target, duration, note, chosen, member_q, e
     head = dict(section=section, network=network, internal=internal, target=target, duration_s=duration, note=note, baseline_mae=baseline)
     if member_q is None:
         nan = float("nan")
-        return {**head, **dict(n_people=0, n_measurements=0, mae=nan, me=nan, sd=nan, mae_s=nan, member_mae_mean=nan, member_mae_min=nan,
+        return {**head, **dict(n_people=0, n_measurements=0, mae=nan, rmse=nan, me=nan, sd=nan, mae_s=nan, member_mae_mean=nan, member_mae_min=nan,
                                member_mae_max=nan), "note": "NOT COMPUTABLE: component missing in the stored rows"}
     persons, y, _ = _arrays(chosen)
     return {**head, **series_metrics(persons, y, member_q, ensemble_q)}
 
 
 def network_specs(duration):
-    """(target, internal name, component key, note) of every network used by the branch `duration` (config.yaml `durations:`)."""
-    cfg = settings.duration(duration)
-    specs = [("sbp", name, name, "SBP map network, member of A3") for name in cfg["sbp_map_members"]]
-    specs.append(("sbp", cfg["sbp_beat_member"], "sbp_beat", "beat network = deployed read-out (TTA)"))
-    specs += [("dbp", name, f"head_{name}", HEAD_NOTE) for name in cfg["dbp_map_members"]]
-    specs.append(("dbp", cfg["dbp_beat_member"], "dbp_beat", "beat network = deployed read-out (TTA)"))
+    """All standalone architectures technically supported at measurement duration, plus own DBP heads.
+
+    Standalone map aggregation averages each model's native 10-s windows and available readings
+    over a measurement. The 20-s SBP beat model uses its native overlapping 20-s windows; it is
+    unavailable for 10-s measurements. Final product membership remains configured separately.
+    """
+    specs = [("sbp", name, name, "standalone map head; mean of valid 10-s windows")
+             for name in ("XSxikdO_sbp", "PSxikdO_sbp", "PSxi_sbp")]
+    specs.append(("sbp", "RBSt_Laug_sbp", "standalone_RBSt_Laug_sbp", "standalone 10-s beat model; native-window aggregation"))
+    if duration >= 20:
+        specs.append(("sbp", "RBS20t_sbp", "standalone_RBS20t_sbp", "standalone 20-s beat model; native overlapping-window aggregation"))
+    specs += [("dbp", name, name, HEAD_NOTE + "; mean of valid 10-s windows")
+              for name in ("BSXaDHn_dbp", "NXa2n_dbp", "BSXaHA_dbp")]
+    specs.append(("dbp", "RBNdm_dbp", "dbp_beat", "beat network = deployed read-out (TTA)"))
     return specs
 
 
@@ -231,22 +240,23 @@ def format_markdown(table, columns, signed=("me",)):
     return "\n".join(lines)
 
 
-MAIN_COLUMNS = ("network", "internal", "target", "duration_s", "n_measurements", "mae", "me", "sd", "mae_s", "member_mae_mean", "member_mae_min",
+MAIN_COLUMNS = ("network", "internal", "target", "duration_s", "n_measurements", "mae", "rmse", "me", "sd", "mae_s", "member_mae_mean", "member_mae_min",
                 "member_mae_max", "baseline_mae")
-PRODUCT_COLUMNS = ("network", "duration_s", "n_measurements", "mae", "me", "sd", "mae_s", "baseline_mae", "member_mae_min", "member_mae_max")
-MEMBER_COLUMNS = ("network", "target", "duration_s") + tuple(f"m{g}" for g in range(12)) + ("mean", "min", "max", "ensemble")
+PRODUCT_COLUMNS = ("network", "duration_s", "n_measurements", "mae", "rmse", "me", "sd", "mae_s", "baseline_mae", "member_mae_min", "member_mae_max")
 PERSON_COLUMNS = ("network", "target", "duration_s", "person", "n_measurements", "label", "mean_prediction", "mae", "me", "baseline_mae")
 
 
 def member_table(report):
-    """One row per network series: the MAE of its members 0 .. 11, their mean / min / max and the ensemble-of-12 MAE."""
+    """One row per series with a dynamically sized member metric column for each available group member."""
     out = []
     for r in report["networks"] + report["readouts"] + report["products"]:
         if np.isnan(r["mae"]):
             continue
         row = dict(network=r["network"], target=r["target"], duration_s=r["duration_s"], mean=r["member_mae_mean"], min=r["member_mae_min"],
                    max=r["member_mae_max"], ensemble=r["mae"])
-        row.update({f"m{g}": r[f"member_mae_{g}"] for g in range(12) if f"member_mae_{g}" in r})
+        member_ids = [int(k.removeprefix("member_mae_")) for k in r if k.startswith("member_mae_") and k.removeprefix("member_mae_").isdigit()]
+        row.update({f"m{g}": r[f"member_mae_{g}"] for g in range(r.get("n_members", max(member_ids, default=-1) + 1))
+                    if f"member_mae_{g}" in r})
         out.append(row)
     return out
 
@@ -254,16 +264,18 @@ def member_table(report):
 def sections(report, per_member=False, per_person=False, markdown=False, person_table=None):
     """The tables of the report as (title, text) pairs."""
     fmt = format_markdown if markdown else format_table
-    notes = [f"Network / read-out rows: q = cen + {report['shrink']:g} * (p - cen), MAE / ME / SD of the ensemble of the 12 members; member columns = MAE of "
+    notes = [f"Network / read-out rows: q = cen + {report['shrink']:g} * (p - cen), metrics of the seed ensemble; member columns = MAE of "
              "the single members; -S leaves samchen out (blank when he is not scored); baseline = training median.",
-             "Rows marked 'head only' are the own regression head of a DBP map network: not a deployed output (the product uses the G1 ridge on its "
-             "embedding).  Rows marked NOT COMPUTABLE could not be rebuilt from the stored data."]
+             "RMSE is pooled over all measurement errors; MAE is subject-balanced; ME / SD are pooled. Rows marked 'head only' are the own regression "
+             "head of a DBP map network: not a deployed output (the product uses the G1 ridge on its embedding). Rows marked NOT COMPUTABLE could not be rebuilt."]
     out = [("Notes", "\n".join(notes)), ("Networks (their own error)", fmt(report["networks"], MAIN_COLUMNS + ("note",)))]
     if report["readouts"]:
         out.append(("Deployed read-out parts", fmt(report["readouts"], MAIN_COLUMNS)))
         out.append(("Final ensemble product", fmt(report["products"], PRODUCT_COLUMNS)))
     if per_member:
-        out.append(("Members 0..11 (MAE of each single member)", fmt(member_table(report), MEMBER_COLUMNS)))
+        members = member_table(report)
+        member_columns = ("network", "target", "duration_s") + tuple(f"m{g}" for g in range(max((len([k for k in row if k.startswith("m") and k[1:].isdigit()]) for row in members), default=0))) + ("mean", "min", "max", "ensemble")
+        out.append(("Member MAE and seed ensemble MAE", fmt(members, member_columns)))
     if per_person:
         out.append(("Per person", fmt(person_table if person_table is not None else report["persons"], PERSON_COLUMNS)))
     return out
@@ -278,7 +290,9 @@ def write_csv(report, path):
     """All network / read-out / product rows of the report as a CSV file (member MAEs in the last 12 columns)."""
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="") as f:
-        writer = csv.DictWriter(f, fieldnames=list(FIRST_COLUMNS) + [f"member_mae_{g}" for g in range(12)], extrasaction="ignore")
+        max_members = max((max((int(k.removeprefix("member_mae_")) for k in row if k.startswith("member_mae_") and k.removeprefix("member_mae_").isdigit()), default=-1) + 1
+                           for row in all_table(report)), default=0)
+        writer = csv.DictWriter(f, fieldnames=list(FIRST_COLUMNS) + ["rmse"] + [f"member_mae_{g}" for g in range(max_members)], extrasaction="ignore")
         writer.writeheader()
         writer.writerows(all_table(report))
 
