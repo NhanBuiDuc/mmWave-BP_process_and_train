@@ -47,6 +47,7 @@ def predict(session_dir, start_s=0, duration="all", device="cpu", weights_source
         raise SystemExit("predict.duration must be all, 10, 20 or 30")
     if str(device).startswith("cuda") and str(device) in ("cuda", "cuda:0"):
         raise SystemExit("GPU 0 is reserved: set predict.device to cpu or cuda:N with N >= 1")
+    settings.check_gpu_exists("predict.device", str(device))
     if session_dir is None:
         raise SystemExit("predict.session_dir is empty: set the recording folder (with adc_data.bin and frame_clock.csv) in config.yaml")
     session_dir = Path(session_dir)

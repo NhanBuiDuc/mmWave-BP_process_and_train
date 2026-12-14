@@ -313,10 +313,17 @@ def _resolve_device(path: str, value: str) -> str:
             return "cpu"
         print(f"[config] {path}: auto -> cuda:{best} ({free[best]:.1f} GiB free)")
         return f"cuda:{best}"
-    index = int(value.split(":")[1])
-    if index >= count:
-        raise SystemExit(f"{CONFIG_FILE}: `{path}: {value}` but this machine has {count} GPU(s) visible (cuda:0 .. cuda:{count - 1}); use `auto`, `cpu` or an existing GPU")
     return value
+
+
+def check_gpu_exists(path: str, value: str):
+    """Stop with a clear message when `value` is a `cuda:N` that this machine does not have.  Called by the command that really uses the device
+    (training, evaluation, prediction), so a command that runs on the CPU is not stopped by the GPU of another block."""
+    if value.startswith("cuda:"):
+        import torch
+        count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+        if int(value.split(":")[1]) >= count:
+            raise SystemExit(f"{CONFIG_FILE}: `{path}: {value}` but this machine has {count} GPU(s) visible (cuda:0 .. cuda:{count - 1}); use `auto`, `cpu` or an existing GPU")
 
 
 for _block in ("process", "train", "evaluate", "predict"):

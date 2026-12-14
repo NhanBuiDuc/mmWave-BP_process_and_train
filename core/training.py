@@ -62,6 +62,7 @@ def resolve_device(name: str) -> torch.device:
     device = torch.device(name)
     if device.type == "cuda" and (device.index in (None, 0)):
         raise SystemExit("GPU 0 is reserved: set a device `cuda:N` with N >= 1 in config.yaml")
+    settings.check_gpu_exists("device", str(device))
     return device
 
 

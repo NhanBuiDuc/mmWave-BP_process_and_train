@@ -1297,7 +1297,11 @@ def test_usability(L):
     out["typo_block"] = "Did you mean 'train'" in refused(lambda c: c.update(trian={}))
     out["typo_mode"] = "Did you mean 'split'" in refused(lambda c: c.update(evaluate=dict(mode="splitt")))
     out["missing_folder"] = "does not exist" in refused(lambda c: c["data"].update(roots=["/nonexistent/none"]))
-    out["missing_gpu"] = "this machine has" in refused(lambda c: c.update(train=dict(device="cuda:99")))
+    try:
+        st.check_gpu_exists("train.device", "cuda:99")
+        out["missing_gpu"] = False
+    except SystemExit as error:
+        out["missing_gpu"] = "this machine has" in str(error)
     out["no_test_people"] = "split.test_people" in refused(lambda c: c.update(split=dict(enabled=True)))
     record("r.errors", out)
     record("r.errors.all_clear", all(out.values()))

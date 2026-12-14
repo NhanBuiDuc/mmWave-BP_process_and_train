@@ -10,7 +10,7 @@ split:
   - tf
   - tg
   train_people: rest
-  output: /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/s_all
+  output: /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/s_cache
 train:
   models: all
   device: cpu
