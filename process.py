@@ -1,28 +1,29 @@
-"""Data processing in ONE command, no arguments:    python process.py
+"""Data processing: raw ADC -> features.   Run:  python process.py     (settings: `data.roots` and `process:` of config.yaml)
 
-Reads `config.yaml` (data folders, feature folder, `process:` settings) and runs
-  1. `preprocessing.main()`   raw ADC -> one feature file per recording in `paths.features`  (`data/features/<recording>.npz`)
-  2. `loop_features.main()`   loop tokens of the 10-s beat network                           (`data/features/loops_<recording>.npz`)
-Recordings that already have a feature file are skipped, so the command can be repeated after an interruption.
-For one sample step by step use `process_sample.py`; for the 23 individual steps see `preprocessing_steps.py`.
-Optional flags: --no-progress (no tqdm bars), --quiet (no shape lines)."""
-import argparse
+Input : the session folders of `data.roots` (adc_data.bin, frame_clock.csv, steps.csv, bp_readings.csv)
+Output: data/features/<recording>.npz        the 9 sub-bin readings -> maps, streams and beat tokens of every window  (preprocessing.py)
+        data/features/loops_<recording>.npz  single-loop beat tokens, the training augmentation of the 10-s beat network (loop_features.py)
+Recordings that already have a file are skipped (`process.overwrite: true` rebuilds them); an incomplete adc_data.bin is skipped with a warning.
+`demo: true` processes only the first 30 s of Bao and Phat into outputs/demo/features.
+"""
+import numpy as np
 
-import loop_features
-import preprocessing
-import settings
-from utils import add_flags
+from core import loop_features, preprocessing, settings
+from core.recipes import DEMO_SIZES, RANGE_FFT_CHUNK_FRAMES
+from core.utils import echo
 
 
-def main(argv=None):
-    parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    add_flags(parser)
-    args = parser.parse_args(argv)
-    flags = (["--no-progress"] if args.no_progress else []) + (["--quiet"] if args.quiet else [])
-    cfg = settings.load()["process"]
-    shared = ["--threads", str(cfg["threads"])] + flags
-    preprocessing.main(["--device", cfg["device"]] + (["--overwrite"] if cfg["overwrite"] else []) + shared)
-    loop_features.main(shared)
+def main():
+    cfg = settings.PROCESS
+    recordings = settings.recordings()                       # 5min: one per session, 9points: one per radar step
+    max_seconds, chunk = None, RANGE_FFT_CHUNK_FRAMES
+    if settings.DEMO:
+        recordings = [r for r in recordings if any(part in r.name for part in DEMO_SIZES["sessions"])]
+        max_seconds = DEMO_SIZES["seconds"]
+        chunk = int(np.ceil(DEMO_SIZES["seconds"] * preprocessing.C.FS / DEMO_SIZES["range_batches"]))
+    echo(f"[process] {len(recordings)} recordings from {[str(p) for p in settings.DATA_ROOTS]} -> {settings.FEATURES_DIR}")
+    preprocessing.process_recordings(recordings, settings.FEATURES_DIR, cfg["device"], cfg["threads"], cfg["overwrite"], max_seconds, chunk)
+    loop_features.process_recordings(recordings, settings.FEATURES_DIR, cfg["threads"], max_seconds)
 
 
 if __name__ == "__main__":

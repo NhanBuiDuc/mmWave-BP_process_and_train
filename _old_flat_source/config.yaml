@@ -1,0 +1,149 @@
+# All fixed paths and run settings of mmwave_bp. Relative paths are relative to this folder.
+# With this file the commands need no path arguments:
+#   python process.py              (data processing in one command: preprocessing.py, then loop_features.py; recordings that already have a feature file are skipped)
+#   python preprocessing.py        (only the features; all recordings of both data folders)
+#   python loop_features.py        (only the loop tokens)
+#   python train.py                (`split.enabled: true`: trains on the train people only, fits the read-outs inside them, reports the test people;
+#                                   `split.enabled: false`: trains `train.models` on ALL recordings of 5min and 9points)
+#   python evaluate.py             (`evaluate.mode`: lopo = every person is held out in turn, split made automatically;
+#                                   per-model = error of every individual network from the finished LOPO run;
+#                                   split = the test report of the train / test split from the files of `split.output`)
+#   python predict.py              (the measurement in `predict`)
+# Any command line argument (--data, --out, --device, ...) still overrides the value here.
+
+data:
+  roots:                         # every folder is scanned for session folders (adc_data.bin + bp_readings.csv)
+    - /data/nas07_new/PersonalData/buiducnhan/mmWave/5min      # one 5-minute radar step per session
+    - /data/nas07_new/PersonalData/buiducnhan/mmWave/9points   # 9 radar steps (positions P1..P9) per session: one recording per position
+  trial_data: null               # optional folder with unlabelled trial recordings (DBP mean teacher), e.g. /path/to/trials
+
+paths:
+  features: data/features        # preprocessing.py writes, train.py reads
+  models: outputs/models         # train.py writes the checkpoints
+  lopo: outputs/lopo             # evaluate.py (lopo) working folder and product CSVs
+  weights: weights               # deployed checkpoints read by predict.py
+
+process:                         # `python process.py`
+  device: cpu                    # torch device of the map computation (float64 on the CPU is the reference)
+  threads: 8
+  overwrite: false               # true = rebuild feature files that already exist
+
+train:
+  models: all                    # all = the nine networks in the legacy order, or one name, e.g. dbp-multistream-cnn
+  device: cuda:3                 # cpu or cuda:N (N >= 1; never GPU 0)
+  seeds: 12                      # members per network
+  seed0: 0
+  overwrite: false               # true = retrain selected networks even when a checkpoint exists
+
+# Public input contract for the nine deployed architectures. Detailed recipes and feature-stream
+# channel layouts remain in config.py; the distillation teacher is a training dependency only.
+models:
+  sbp-map-cnn-distill: {input_s: 10, teacher_s: 30}
+  sbp-prototype-map-distill: {input_s: 10, teacher_s: 30}
+  sbp-prototype-map: {input_s: 10}
+  sbp-beat-transformer-10s: {input_s: 10}
+  sbp-beat-transformer-20s: {input_s: 20}
+  dbp-multistream-cnn: {input_s: 10}
+  dbp-learned-bin-selector-cnn: {input_s: 10}
+  dbp-subbin-augmented-cnn: {input_s: 10}
+  dbp-beat-transformer-wasserstein: {input_s: 10}
+
+# Visible deployed membership. Numerical readings, shrink and fusion coefficients remain in config.py.
+ensemble:
+  10:
+    sbp_maps: [sbp-map-cnn-distill, sbp-prototype-map-distill]
+    sbp_beat: sbp-beat-transformer-10s
+  20:
+    sbp_maps: [sbp-map-cnn-distill, sbp-prototype-map]
+    sbp_beat: sbp-beat-transformer-20s
+  30:
+    sbp_maps: [sbp-map-cnn-distill, sbp-prototype-map]
+    sbp_beat: sbp-beat-transformer-20s
+  dbp:
+    maps: [dbp-multistream-cnn, dbp-learned-bin-selector-cnn, dbp-subbin-augmented-cnn]
+    beat: dbp-beat-transformer-wasserstein
+
+evaluate:
+  mode: split                    # split = evaluate outputs/split without training; LOPO is explicit
+                                 # per-model = error of each network (and of its 12 members) from the finished LOPO run (`python evaluate.py --per-model`)
+                                 # split = test report of the train / test split (`python evaluate.py --split`)
+                                 # from-csv = score stored prediction CSVs
+  device: cuda:3
+  seeds: 12
+  people: all                    # all, or a list such as [bao, ha]
+  from_csv: []                   # mode from-csv: prediction CSVs to score
+  models: all
+  duration: all
+  per_member: true
+  per_person: true
+
+predict:                         # measurement used by `python predict.py` without arguments
+  session_dir: /data/nas07_new/PersonalData/buiducnhan/mmWave/5min/20261105_Bao_lan1
+  start_s: 0
+  duration: all                  # all, 10, 20 or 30 s
+  device: cpu
+  weights_source: deployed       # deployed or trained (outputs/split/models)
+
+# ====================================================================================================== train / test split
+split:                           # `python train.py` with `enabled: true`; `python evaluate.py --split` recomputes the report
+  enabled: true                  # false = train.py trains on all recordings (old behaviour); command line: --split / --no-split
+  # Test people = three of the 14 people other than the DBP outlier SamChen, spanning the SBP range low / mid / high:
+  #   yingli SBP 102.0 DBP 68.5,  farchan 109.5 / 80.0,  phat 123.0 / 77.5.
+  # SamChen (146.5 / 110.0) stays in the training set: without him the training labels would not cover his range.
+  # Names are the `subject` field of `dataset.read_labels` (lower case).
+  test_people: [yingli, farchan, phat]
+  train_people: rest             # every other person
+  # Recordings used for training: ALL recordings of the train people from BOTH data roots (5min and 9points; e.g. the 9points recordings of
+  # Ha belong to subject `ha`, a train person).  No recording of a test person is used by any model that is fitted (networks, proxy
+  # networks, G1 ridge, A3 weights); see `dataset.split_recordings`.
+  output: outputs/split          # models/ (nine checkpoints + read-outs), pairs/ (proxy networks), test_rows_<person>.json, test_report.*
+
+# ====================================================================================================== per-duration configuration
+# One sub-block per measurement length (10, 20, 30 s).  ensemble.py / evaluate.py / train.py read these values through
+# `settings.duration(d)`; edit a value here to change the branch.  Values equal the deployed v8.2 constants.
+#   windows_10s      10-s windows averaged in one measurement (measurement = duration / 10 windows)
+#   beat_window_s    window length of the SBP beat network input (10 = 10-s tokens, 20 = 20-s tokens)
+#   beat_windows     windows of `beat_window_s` averaged in one measurement (20-s windows start every 10 s)
+#   readings         reading ids (sub-bin offsets of the range grid) used by the SBP maps, the SBP beat member (TTA) and the DBP members
+#                    (they must exist in the feature files: `feature_extraction.deployed_needs` decides what is extracted)
+#   sbp_map_members  the A3 members; their weights are NOT here: they are fitted by `train.py` and stored in weights/stats.json ("a3")
+#   dbp_map_members  must be identical in all three branches: the G1 ridge (weights/G1_ridge.npz) is one fit over these three blocks
+#   sbp / dbp        product  value = centre + shrink * (share * map part + (1 - share) * beat part - centre)
+#   lopo_a3_proxy    networks that stand in for the A3 members inside the leave-one-person-out / split read-out fit (inner proxies)
+durations:
+  10:
+    windows_10s: 1
+    beat_window_s: 10
+    beat_windows: 1
+    readings: {sbp_maps: [0, -1, 1, 3, -3], sbp_beat: [0, -1, 1, 3, -3], dbp: [0, -1, 1, 3, -3, 4, -4, 5, -5]}
+    sbp_map_members: [XSxikdO_sbp, PSxikdO_sbp]
+    sbp_beat_member: RBSt_Laug_sbp
+    dbp_map_members: [BSXaDHn_dbp, NXa2n_dbp, BSXaHA_dbp]
+    dbp_beat_member: RBNdm_dbp
+    sbp: {shrink: 1.1, map_share: 0.85}
+    dbp: {shrink: 1.3, ridge_share: 0.4375}
+    lopo_a3_proxy: [XSxi_sbp, PSxi_sbp]
+  20:
+    windows_10s: 2
+    beat_window_s: 20
+    beat_windows: 1
+    readings: {sbp_maps: [0, -1, 1], sbp_beat: [0, -1, 1, 3, -3], dbp: [0, -1, 1, 3, -3, 4, -4, 5, -5]}
+    sbp_map_members: [XSxikdO_sbp, PSxi_sbp]
+    sbp_beat_member: RBS20t_sbp
+    dbp_map_members: [BSXaDHn_dbp, NXa2n_dbp, BSXaHA_dbp]
+    dbp_beat_member: RBNdm_dbp
+    sbp: {shrink: 1.1, map_share: 0.85}
+    dbp: {shrink: 1.3, ridge_share: 0.4375}
+    lopo_a3_proxy: [XSxi_sbp, PSxi_sbp]
+  30:
+    windows_10s: 3
+    beat_window_s: 20
+    beat_windows: 2
+    readings: {sbp_maps: [0, -1, 1], sbp_beat: [0, -1, 1, 3, -3], dbp: [0, -1, 1, 3, -3, 4, -4, 5, -5]}
+    sbp_map_members: [XSxikdO_sbp, PSxi_sbp]
+    sbp_beat_member: RBS20t_sbp
+    dbp_map_members: [BSXaDHn_dbp, NXa2n_dbp, BSXaHA_dbp]
+    dbp_beat_member: RBNdm_dbp
+    sbp: {shrink: 1.1, map_share: 0.85}
+    dbp: {shrink: 1.3, ridge_share: 0.4375}
+    lopo_a3_proxy: [XSxi_sbp, PSxi_sbp]

@@ -1,0 +1,100 @@
+data:
+  roots:
+  - /data/nas07_new/PersonalData/buiducnhan/mmWave/5min
+  - /data/nas07_new/PersonalData/buiducnhan/mmWave/9points
+  trial_data: null
+paths:
+  features: data/features
+  models: outputs/models
+  lopo: outputs/lopo
+  weights: weights
+process:
+  device: cpu
+  threads: 8
+  overwrite: false
+train:
+  models: all
+  device: cuda:3
+  seeds: 12
+  seed0: 0
+  overwrite: false
+split:
+  enabled: true
+  train_people: rest
+  test_people:
+  - yingli
+  - farchan
+  - phat
+  output: outputs/split
+models:
+  sbp-map-cnn-distill:
+    input_s: 10
+    teacher_s: 30
+    batch_size: 32
+  sbp-prototype-map-distill:
+    input_s: 10
+    teacher_s: 30
+    batch_size: 32
+  sbp-prototype-map:
+    input_s: 10
+    batch_size: 32
+  sbp-beat-transformer-10s:
+    input_s: 10
+    batch_size: 16
+  sbp-beat-transformer-20s:
+    input_s: 20
+    batch_size: 16
+  dbp-multistream-cnn:
+    input_s: 10
+    batch_size: 32
+  dbp-learned-bin-selector-cnn:
+    input_s: 10
+    batch_size: 32
+  dbp-subbin-augmented-cnn:
+    input_s: 10
+    batch_size: 32
+  dbp-beat-transformer-wasserstein:
+    input_s: 10
+    batch_size: 16
+evaluate:
+  mode: split
+  models: all
+  duration: all
+  device: cuda:3
+  people: all
+  per_member: true
+  per_person: true
+  overwrite: false
+ensemble:
+  10:
+    map_windows: 1
+    sbp_beat_window_s: 10
+    sbp_beat_windows: 1
+    sbp_maps:
+    - sbp-map-cnn-distill
+    - sbp-prototype-map-distill
+    sbp_beat: sbp-beat-transformer-10s
+  20:
+    map_windows: 2
+    sbp_beat_window_s: 20
+    sbp_beat_windows: 1
+    sbp_maps:
+    - sbp-map-cnn-distill
+    - sbp-prototype-map
+    sbp_beat: sbp-beat-transformer-20s
+  30:
+    map_windows: 3
+    sbp_beat_window_s: 20
+    sbp_beat_windows: 2
+    sbp_maps:
+    - sbp-map-cnn-distill
+    - sbp-prototype-map
+    sbp_beat: sbp-beat-transformer-20s
+  dbp:
+    maps:
+    - dbp-multistream-cnn
+    - dbp-learned-bin-selector-cnn
+    - dbp-subbin-augmented-cnn
+    beat: dbp-beat-transformer-wasserstein
+    beat_window_s: 10
+demo: false
