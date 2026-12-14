@@ -250,10 +250,13 @@ def recipe_name(internal_name):
 def load_readouts(weights_dir, ensemble: Ensemble):
     """Add `stats.json` (A3 weights, centres) and the G1 ridge of a folder to `ensemble`; False when the folder has no read-outs (not all nine trained)."""
     weights_dir = Path(weights_dir)
-    if not ((weights_dir / "stats.json").exists() and (weights_dir / "G1_ridge.npz").exists()):
+    stats_path = weights_dir / "stats.json"
+    if not (stats_path.exists() and stats_path.stat().st_size > 0 and (weights_dir / "G1_ridge.npz").exists()):     # empty file = an interrupted fit
         return False
-    with open(weights_dir / "stats.json") as f:
-        ensemble.stats = json.load(f)
+    try:
+        ensemble.stats = json.loads(stats_path.read_text())
+    except json.JSONDecodeError:
+        return False
     ensemble.centre = dict(ensemble.stats["centre"])
     ridge = np.load(weights_dir / "G1_ridge.npz", allow_pickle=True)
     ensemble.ridge = {key: np.asarray(ridge[key], np.float64) for key in ("mu", "sd", "w", "b")}

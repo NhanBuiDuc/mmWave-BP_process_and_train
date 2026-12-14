@@ -24,12 +24,20 @@ root, a metric, a read-out; what to re-run).
 | `evaluate.py` | `evaluate.mode` | `split`: report of the test people from the trained checkpoints (never retrains); `lopo`: leave-one-person-out by retraining; `per-model`: networks of a finished LOPO run; `from-csv`: report rebuilt from `predictions*.csv` |
 | `predict.py` | `predict.*` | SBP / DBP on the screen for the length(s) in `predict.duration`; the header says DEPLOYED or TRAINED weights |
 
-## config.yaml (every key is validated when a command starts; the comments in the file explain each one)
-`data` (roots, trial_data) | `paths` | `process` (device, threads, overwrite) | `train` (models, device, seeds, seed0, overwrite) | `split` (enabled, train_people,
-test_people, output) | `models` (input window per architecture; checked against `core/recipes.py`) | `evaluate` (mode, models, duration, device, people,
-per_member, per_person, overwrite) | `predict` (session_dir, start_s, duration, device, weights_source) | `ensemble` (members of the final ensemble; checked against
-`core/recipes.py`: the A3 / G1 weights belong to exactly these members) | `demo`.  `MMWAVE_CONFIG=<file>` loads another YAML (used by the tests).
-Absolute paths appear only in this file (the data roots and `predict.session_dir`); the code resolves everything else relative to this folder.
+## config.yaml
+Only `data.roots` and `split.test_people` are required; every other key has a default (shown in the comments of the file) and may be deleted.  The file has 8 parts:
+data, split (test people), train, evaluate, predict, process, paths, and an optional advanced part (`models`: input window and batch size per architecture,
+`ensemble`: members of the final ensemble; both are checked against `core/recipes.py` and a different value is refused, because the A3 weights and the G1 ridge
+belong to exactly these members).  `train.batch_size` sets one batch size for all networks (null = each network's own `models.<name>.batch_size`, deployed 32 maps /
+16 beat).  `device`: `auto` (GPU with the most free memory, never GPU 0, at least 6 GiB, else cpu), `cpu` or `cuda:N`.  `MMWAVE_CONFIG=<file>` loads another YAML.
+Mistakes stop the command with a message: a typo gets "Did you mean ...", a missing data folder, a GPU that does not exist, an unknown key or block, a wrong value.
+Absolute paths appear only in this file; the code resolves everything else relative to this folder.
+
+## Automatic steps and early checks
+- `train.py` processes recordings that have no feature file (`process.auto: true`), then checks the split BEFORE the long training: no test person with features, or too few train
+  people for the read-outs, stops it; some test people without features give a warning.
+- `evaluate.py` (mode split) never retrains; it refuses checkpoints that are missing, have no fingerprint, changed after training, or were trained for another split.
+- Checkpoints and proxy files from the older flat code (no fingerprint) are adopted if newer than the features and matching the people / centre; otherwise retrained.
 
 ## Data flow
 raw ADC `(n, 24576)` int16 -> `core/preprocessing.py` (range FFT, 9 sub-bin readings `(n, 12, 18)`) -> `core/feature_extraction.py` (10-s windows: spectral
@@ -53,7 +61,7 @@ read-outs.  `tests/regression.py` (checks g, i, j) verifies this.  MAE = mean ov
     nice -n 10 python tests/regression.py --tree "$PWD" --label mycheck     # CPU, demo scale; result outputs/regression/mycheck.json
     python tests/regression.py --compare --before before_handover --after after_handover
 Checks a-h: numerics against the stored fixtures; i-p: training one / nine networks, evaluation modes, predict, data coverage, caches / fingerprints, config
-validation, LOPO; q: old checkpoints and fingerprints are still accepted.  Letters per kind of change: `docs/DEVELOPER_GUIDE.md` section 4.
+validation, LOPO; q: old checkpoints and fingerprints are still accepted; r: config defaults, typo hints, automatic processing, early checks.  Letters per kind of change: `docs/DEVELOPER_GUIDE.md` section 4.
 
 ## Known limits
 `docs/KNOWN_ISSUES.md` (ADC I/Q order, zero frames, GPU non-determinism: beat Transformers on GPU differ from CPU by up to ~0.1 mmHg).  Research notes, the
@@ -61,7 +69,5 @@ validation, LOPO; q: old checkpoints and fingerprints are still accepted.  Lette
 `docs/dev_notes/`.
 
 ## Notes for this folder
-- The previous flat source (train.py with argparse, config.py, report_models.py, ...) is kept unchanged in `_old_flat_source/`; the code now lives in `core/` (recipes: `core/recipes.py`).
-- `data/`, `weights/` and `outputs/` were not changed.  Checkpoints / proxy files made before fingerprints existed are adopted by `python train.py` only if they are newer than the
-  features and match the current people and centre; otherwise they are retrained (or refused, see `train.overwrite`).
-- `models.<name>.batch_size` in `config.yaml` sets the windows per member and step (deployed: 32 map CNNs, 16 beat Transformers).
+- The previous flat source (train.py with argparse, config.py, report_models.py, COMMANDS.txt, ...) is kept unchanged in `_old_flat_source/`; the code lives in `core/`.
+- `data/` and `weights/` were not changed; `outputs/` only gained `outputs/regression/` (test results).

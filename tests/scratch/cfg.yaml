@@ -3,59 +3,21 @@ data:
   - /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/syn/data/5min
   - /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/syn/data/9points
   trial_data: null
-paths:
-  features: /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/syn/features
-  models: outputs/models
-  lopo: outputs/lopo
-  weights: weights
-process:
-  device: cpu
-  threads: 8
-  overwrite: false
+split:
+  enabled: true
+  test_people:
+  - te
+  - tf
+  - tg
+  train_people: rest
+  output: /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/s_all
 train:
   models: all
   device: cpu
   seeds: 2
   seed0: 0
+  batch_size: null
   overwrite: false
-split:
-  enabled: true
-  train_people: rest
-  test_people:
-  - te
-  - tf
-  - tg
-  output: /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/split_default
-models:
-  sbp-map-cnn-distill:
-    input_s: 10
-    teacher_s: 30
-    batch_size: 32
-  sbp-prototype-map-distill:
-    input_s: 10
-    teacher_s: 30
-    batch_size: 32
-  sbp-prototype-map:
-    input_s: 10
-    batch_size: 32
-  sbp-beat-transformer-10s:
-    input_s: 10
-    batch_size: 16
-  sbp-beat-transformer-20s:
-    input_s: 20
-    batch_size: 16
-  dbp-multistream-cnn:
-    input_s: 10
-    batch_size: 32
-  dbp-learned-bin-selector-cnn:
-    input_s: 10
-    batch_size: 32
-  dbp-subbin-augmented-cnn:
-    input_s: 10
-    batch_size: 32
-  dbp-beat-transformer-wasserstein:
-    input_s: 10
-    batch_size: 16
 evaluate:
   mode: split
   models: all
@@ -71,6 +33,46 @@ predict:
   duration: all
   device: cpu
   weights_source: deployed
+process:
+  device: cpu
+  threads: 8
+  overwrite: false
+  auto: false
+paths:
+  features: /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/syn/features
+  models: outputs/models
+  lopo: outputs/lopo
+  weights: weights
+models:
+  sbp-map-cnn-distill:
+    input_s: 10
+    teacher_s: 30
+    batch_size: 8
+  sbp-prototype-map-distill:
+    input_s: 10
+    teacher_s: 30
+    batch_size: 8
+  sbp-prototype-map:
+    input_s: 10
+    batch_size: 8
+  sbp-beat-transformer-10s:
+    input_s: 10
+    batch_size: 8
+  sbp-beat-transformer-20s:
+    input_s: 20
+    batch_size: 8
+  dbp-multistream-cnn:
+    input_s: 10
+    batch_size: 8
+  dbp-learned-bin-selector-cnn:
+    input_s: 10
+    batch_size: 8
+  dbp-subbin-augmented-cnn:
+    input_s: 10
+    batch_size: 8
+  dbp-beat-transformer-wasserstein:
+    input_s: 10
+    batch_size: 8
 ensemble:
   10:
     map_windows: 1

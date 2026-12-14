@@ -1,0 +1,51 @@
+mmwave_bp: how to run it
+========================
+Edit config.yaml (the only file you edit), then run the commands below from this folder.  No arguments.
+Only `data.roots` and `split.test_people` are required in config.yaml; every other key may be deleted (the default is in the comment).
+A typo ("allf", "seeed") stops the command with a message that says what you probably meant.
+GPU: `device: auto` takes the GPU (never GPU 0) with the most free memory (>= 6 GiB), else cpu; or write cpu / cuda:N (N >= 1).
+
+0. install (once)
+   pip install -r requirements.txt
+
+1. process the data   (raw ADC -> features in data/features; finished recordings are skipped)
+   python process.py
+   train.py does this automatically for recordings that have no feature file (process.auto: true).
+
+2. train   (train: and split: blocks of config.yaml)
+   python train.py
+   train.models: all            the nine networks on the TRAIN people, then the A3 / G1 read-outs (inside the train people), then three reports
+                                MEASUREMENT 10 s / 20 s / 30 s (every network, every member, Seed Ensemble, A3, G1, final SBP / DBP ensemble)
+                                -> outputs/split/test_report.csv / .json / .md and predictions.csv
+   train.models: <name>         ONLY that network (+ its 30-s teacher if it is a distillation network) is trained, then evaluated at its input length:
+                                Member 0 .. Member N-1 and Seed Ensemble -> outputs/split/test_report_<name>.*
+   train.models: [a, b]         the listed networks only
+   train.seeds / seed0          members per network / group seed;  train.batch_size: one batch size for all networks (null = each network's own value)
+   train.overwrite: false       a finished checkpoint is reused if it matches the config; a changed one is REFUSED (set true to retrain)
+   split.enabled: false         train on ALL recordings -> outputs/models (no test set, nothing is evaluated)
+   Files made by the older flat code (no .fp.json) are adopted if they are newer than the features and match the people / centre; else retrained.
+
+3. evaluate   (evaluate: block)
+   python evaluate.py
+   evaluate.mode: split         test people from outputs/split/models, NEVER retrains (default)
+   evaluate.models: all | <name> | [list]      one network needs only its own checkpoint (DBP CNNs: own head, labelled "head only")
+   evaluate.duration: all | 10 | 20 | 30       measurement length in seconds
+   evaluate.people: all | [yingli, ...]        per_member / per_person: true | false;   overwrite: true recomputes the stored outputs
+   evaluate.mode: from-csv      rebuild the last report from predictions.csv (no network is run)
+   evaluate.mode: lopo          leave-one-person-out by RETRAINING (hours, GPU) -> outputs/lopo/lopo_*.csv; the only mode that retrains
+   evaluate.mode: per-model     error of every network of a finished LOPO run -> outputs/lopo/per_model_metrics.*
+   Protocols: "deployed" = as in the final ensemble; "standalone-mean-of-windows" = network not in that length's ensemble, windows averaged;
+   "standalone-head-only" = DBP CNN head; "N/A" = measurement shorter than the network input (20-s beat network at 10 s).
+
+4. predict one measurement   (predict: block)
+   python predict.py
+   predict.duration: all | 10 | 20 | 30;  predict.weights_source: deployed (weights/) | trained (outputs/split/models);  the header says which
+
+Tests (CPU, demo scale, a few minutes each group; results in outputs/regression/<label>.json)
+   nice -n 10 python tests/regression.py --tree "$PWD" --label mycheck
+   python tests/regression.py --compare --before before --after mycheck
+   --only letters:  a-h numerics   i one network   j all nine   k standalone evaluation   l predict   m coverage   n caches   o config   p LOPO
+                    q old files accepted   r config defaults, typo hints, auto processing, early checks
+
+Demo (tiny sizes, 30 s of Bao and Phat, 2 members): set `demo: true` in config.yaml, run process.py then train.py (outputs/demo).
+The previous flat source and its COMMANDS.txt are in _old_flat_source/.

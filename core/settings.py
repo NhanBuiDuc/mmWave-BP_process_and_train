@@ -21,6 +21,8 @@ EXTENSION POINT (add a data root): `data.roots` in `config.yaml` (any folder wit
 """
 from __future__ import annotations
 
+import copy
+import difflib
 import os
 import re
 from dataclasses import dataclass
@@ -34,7 +36,35 @@ from core import recipes
 os.environ.setdefault("CUDA_DEVICE_ORDER", "PCI_BUS_ID")      # GPU numbers = nvidia-smi numbers (settings is imported before torch)
 ROOT = Path(__file__).resolve().parent.parent          # the folder that holds config.yaml
 CONFIG_FILE = Path(os.environ.get("MMWAVE_CONFIG") or ROOT / "config.yaml")
-CONFIG = yaml.safe_load(CONFIG_FILE.read_text())
+if not CONFIG_FILE.exists():
+    raise SystemExit(f"config file {CONFIG_FILE} does not exist")
+CONFIG = yaml.safe_load(CONFIG_FILE.read_text()) or {}
+
+# Keys a user may leave out of config.yaml: the value below is used.  Only `data.roots` and `split.test_people` (when the split is on) have no default.
+DEFAULTS = dict(
+    data=dict(trial_data=None),
+    paths=dict(features="data/features", models="outputs/models", lopo="outputs/lopo", weights="weights"),
+    process=dict(device="cpu", threads=8, overwrite=False, auto=True),
+    train=dict(models="all", device="auto", batch_size=None, seeds=12, seed0=0, overwrite=False),
+    split=dict(enabled=True, train_people="rest", output="outputs/split"),
+    evaluate=dict(mode="split", models="all", duration="all", device="auto", people="all", per_member=True, per_person=True, overwrite=False),
+    predict=dict(session_dir=None, start_s=0, duration="all", device="cpu", weights_source="deployed"),
+    demo=False,
+)
+
+
+def _merge_defaults(config: dict) -> dict:
+    """The config with the defaults filled in for every missing key (a block that is missing altogether gets all its defaults)."""
+    merged = copy.deepcopy(config)
+    for block, values in DEFAULTS.items():
+        if not isinstance(values, dict):
+            merged.setdefault(block, values)
+        elif block not in merged or merged[block] is None:
+            merged[block] = dict(values)
+        elif isinstance(merged[block], dict):
+            for key, value in values.items():
+                merged[block].setdefault(key, value)
+    return merged
 
 
 def resolve(value) -> Path:
@@ -63,15 +93,25 @@ def expected_ensemble() -> dict:
     return out
 
 
+def _hint(value, choices) -> str:
+    """` Did you mean 'x'?` when `value` is close to one of `choices` (typos such as `allf`), else an empty string."""
+    close = difflib.get_close_matches(str(value), [str(c) for c in choices], n=1, cutoff=0.6)
+    return f" Did you mean {close[0]!r}?" if close else ""
+
+
 def _check_device(bad: list, path: str, value):
+    if value == "auto":
+        return
     if not isinstance(value, str) or not DEVICE_PATTERN.match(value):
-        bad.append(f"`{path}` must be `cpu` or `cuda:N` with N >= 1 (GPU 0 is reserved), not {value!r}")
+        bad.append(f"`{path}` must be `auto` (the free GPU with the most memory, else cpu), `cpu` or `cuda:N` with N >= 1 (GPU 0 is reserved), not {value!r}")
 
 
 def _check_model_list(bad: list, path: str, value):
     chosen = [value] if isinstance(value, str) else value
     if value != "all" and (not isinstance(chosen, list) or not chosen or any(n not in recipes.RECIPES for n in chosen)):
-        bad.append(f"`{path}` must be `all`, one model name or a list of names; the names are {list(recipes.RECIPES)}; got {value!r}")
+        wrong = [n for n in (chosen if isinstance(chosen, list) else []) if n not in recipes.RECIPES]
+        hint = _hint(wrong[0], ["all", *recipes.RECIPES]) if wrong else ""
+        bad.append(f"`{path}` must be `all`, one model name or a list of names; the names are {list(recipes.RECIPES)}; got {value!r}.{hint}")
 
 
 def _check_flag(bad: list, path: str, value):
@@ -90,8 +130,18 @@ def _section(config: dict, bad: list, key: str, required: tuple) -> dict:
             bad.append(f"`{key}.{item}` is missing")
     for item in value:
         if item not in required and item not in OPTIONAL.get(key, ()):
-            bad.append(f"`{key}.{item}` is not a known key (known: {list(required) + list(OPTIONAL.get(key, ()))})")
+            known = list(required) + list(OPTIONAL.get(key, ()))
+            bad.append(f"`{key}.{item}` is not a known key (known: {known}).{_hint(item, known)}")
     return value
+
+
+def _check_roots(config: dict, bad: list):
+    """Every data folder must exist (a typo in a path is the commonest mistake)."""
+    roots = (config.get("data") or {}).get("roots")
+    if isinstance(roots, list):
+        for root in roots:
+            if not Path(str(root)).expanduser().is_dir():
+                bad.append(f"`data.roots`: folder {root} does not exist (or is not readable on this machine)")
 
 
 def _check_data_process_train(config: dict, bad: list):
@@ -100,11 +150,12 @@ def _check_data_process_train(config: dict, bad: list):
     if not isinstance(data.get("roots"), list) or not data.get("roots"):
         bad.append("`data.roots` must be a non-empty list of folders")
     _section(config, bad, "paths", ("features", "models", "lopo", "weights"))
-    process = _section(config, bad, "process", ("device", "threads", "overwrite"))
+    process = _section(config, bad, "process", ("device", "threads", "overwrite", "auto"))
     _check_device(bad, "process.device", process.get("device"))
     if not isinstance(process.get("threads"), int) or process.get("threads", 0) < 1:
         bad.append("`process.threads` must be an integer >= 1")
     _check_flag(bad, "process.overwrite", process.get("overwrite"))
+    _check_flag(bad, "process.auto", process.get("auto"))
     train = _section(config, bad, "train", ("models", "device", "seeds", "seed0", "overwrite"))
     if train.get("batch_size") is not None and (not isinstance(train["batch_size"], int) or isinstance(train["batch_size"], bool) or train["batch_size"] < 1):
         bad.append(f"`train.batch_size` must be empty (null) or an integer >= 1, not {train['batch_size']!r}")
@@ -119,11 +170,13 @@ def _check_data_process_train(config: dict, bad: list):
 
 def _check_split(config: dict, bad: list):
     """Block `split`: the test people and the train people must be lists of names that do not overlap."""
-    split = _section(config, bad, "split", ("enabled", "train_people", "test_people", "output"))
+    split = _section(config, bad, "split", ("enabled", "train_people", "output"))
+    if split.get("enabled") and "test_people" not in split:
+        bad.append("`split.test_people` is missing: list the people that are never used for training, e.g. [yingli, farchan, phat]")
     _check_flag(bad, "split.enabled", split.get("enabled"))
     test = split.get("test_people")
     if not isinstance(test, list) or not all(isinstance(p, str) for p in test) or (split.get("enabled") and not test):
-        bad.append("`split.test_people` must be a list of person names (not empty when the split is enabled)")
+        bad.append("`split.test_people` must be a list of person names that are never used for training, e.g. [yingli, farchan, phat] (not empty when the split is enabled)")
     train_people = split.get("train_people")
     if train_people != "rest" and (not isinstance(train_people, list) or not all(isinstance(p, str) for p in train_people)):
         bad.append("`split.train_people` must be `rest` (every person that is not a test person) or a list of person names")
@@ -159,7 +212,7 @@ def _check_evaluate_predict(config: dict, bad: list):
     """Blocks `evaluate` and `predict`."""
     evaluate = _section(config, bad, "evaluate", ("mode", "models", "duration", "device", "people", "per_member", "per_person"))
     if evaluate.get("mode") not in EVALUATE_MODES:
-        bad.append(f"`evaluate.mode` must be one of {EVALUATE_MODES}, not {evaluate.get('mode')!r}")
+        bad.append(f"`evaluate.mode` must be one of {EVALUATE_MODES}, not {evaluate.get('mode')!r}.{_hint(evaluate.get('mode'), EVALUATE_MODES)}")
     _check_model_list(bad, "evaluate.models", evaluate.get("models"))
     if evaluate.get("duration") not in DURATIONS_ALL:
         bad.append(f"`evaluate.duration` must be one of {DURATIONS_ALL}, not {evaluate.get('duration')!r}")
@@ -171,14 +224,14 @@ def _check_evaluate_predict(config: dict, bad: list):
     _check_flag(bad, "evaluate.per_person", evaluate.get("per_person"))
     if "overwrite" in evaluate:
         _check_flag(bad, "evaluate.overwrite", evaluate["overwrite"])
-    predict = _section(config, bad, "predict", ("session_dir", "start_s", "duration", "device", "weights_source"))
+    predict = _section(config, bad, "predict", ("start_s", "duration", "device", "weights_source"))
     if not isinstance(predict.get("start_s"), (int, float)) or predict.get("start_s", -1) < 0:
         bad.append("`predict.start_s` must be a number >= 0")
     if predict.get("duration") not in DURATIONS_ALL:
         bad.append(f"`predict.duration` must be one of {DURATIONS_ALL}, not {predict.get('duration')!r}")
     _check_device(bad, "predict.device", predict.get("device"))
     if predict.get("weights_source") not in WEIGHTS_SOURCES:
-        bad.append(f"`predict.weights_source` must be `deployed` or `trained`, not {predict.get('weights_source')!r}")
+        bad.append(f"`predict.weights_source` must be `deployed` or `trained`, not {predict.get('weights_source')!r}.{_hint(predict.get('weights_source'), WEIGHTS_SOURCES)}")
 
 
 def _check_ensemble(config: dict, bad: list):
@@ -202,6 +255,7 @@ def _problems(config: dict) -> list:
     """Every problem of a config dict as a readable line (empty list = valid).  EXTENSION POINT (add a config key): add it to the `required`
     tuple of its block in the matching `_check_*` function (or to `OPTIONAL`), then read it below in "values of config.yaml"."""
     bad = []
+    _check_roots(config, bad)
     _check_data_process_train(config, bad)
     _check_split(config, bad)
     _check_models(config, bad)
@@ -210,8 +264,14 @@ def _problems(config: dict) -> list:
     return bad
 
 
-OPTIONAL = {"data": ("trial_data",), "train": ("batch_size",), "evaluate": ("overwrite",)}
-_problem_list = _problems(CONFIG)
+OPTIONAL = {"data": ("trial_data",), "train": ("batch_size",), "evaluate": ("overwrite",), "split": ("test_people",), "predict": ("session_dir",)}
+CONFIG = _merge_defaults(CONFIG)
+CONFIG.setdefault("models", {n: dict(input_s=r.window_seconds, **({"teacher_s": 30} if r.distillation_weight else {})) for n, r in recipes.RECIPES.items()})
+CONFIG.setdefault("ensemble", expected_ensemble())
+CONFIG["split"].setdefault("test_people", [])
+_unknown_blocks = [k for k in CONFIG if k not in DEFAULTS and k not in ("models", "ensemble")]
+_problem_list = [f"`{k}:` is not a known block (known: {[*DEFAULTS, 'models', 'ensemble']}).{_hint(k, [*DEFAULTS, 'models', 'ensemble'])}" for k in _unknown_blocks]
+_problem_list += _problems(CONFIG)
 if _problem_list:
     raise SystemExit(f"{CONFIG_FILE} is not valid:\n  - " + "\n  - ".join(_problem_list))
 
@@ -230,6 +290,38 @@ ENSEMBLE = CONFIG["ensemble"]                           # validated against reci
 EVALUATE = CONFIG["evaluate"]
 EVALUATE_MODE = EVALUATE["mode"]                        # split | lopo | per-model | from-csv
 PREDICT = CONFIG["predict"]                             # session_dir, start_s, duration, device, weights_source (deployed | trained)
+
+
+
+# ====================================================================================================== devices
+MIN_FREE_GIB = 6.0          # `device: auto` only takes a GPU with at least this much free memory (the biggest training needs about 3 GiB + margin)
+
+
+def _resolve_device(path: str, value: str) -> str:
+    """`auto` -> the GPU (never GPU 0) with the most free memory if it has >= MIN_FREE_GIB free, else cpu (said on the screen); `cuda:N` -> checked to exist;
+    `cpu` -> unchanged.  The result is written back into the config values below, so every consumer sees a concrete device."""
+    if value == "cpu":
+        return value
+    import torch                                           # only needed (and slow to import) when a GPU is involved
+    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if value == "auto":
+        free = {i: torch.cuda.mem_get_info(i)[0] / 2 ** 30 for i in range(1, count)}
+        best = max(free, key=free.get) if free else None
+        if best is None or free[best] < MIN_FREE_GIB:
+            print(f"[config] {path}: auto -> cpu (no GPU with >= {MIN_FREE_GIB:g} GiB free among GPUs 1..{count - 1}; free GiB: "
+                  f"{ {i: round(g, 1) for i, g in free.items()} })")
+            return "cpu"
+        print(f"[config] {path}: auto -> cuda:{best} ({free[best]:.1f} GiB free)")
+        return f"cuda:{best}"
+    index = int(value.split(":")[1])
+    if index >= count:
+        raise SystemExit(f"{CONFIG_FILE}: `{path}: {value}` but this machine has {count} GPU(s) visible (cuda:0 .. cuda:{count - 1}); use `auto`, `cpu` or an existing GPU")
+    return value
+
+
+for _block in ("process", "train", "evaluate", "predict"):
+    CONFIG[_block]["device"] = _resolve_device(f"{_block}.device", CONFIG[_block]["device"])
+
 
 # ---- folders
 FEATURES_DIR = resolve(CONFIG["paths"]["features"])

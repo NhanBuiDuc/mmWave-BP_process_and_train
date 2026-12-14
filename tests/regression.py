@@ -60,12 +60,27 @@ RESULTS = {}
 
 
 # ====================================================================================================== layout handling
+def tree_config(tree) -> dict:
+    """config.yaml of a tree with every device set to cpu (the tests hide the GPUs; a `cuda:N` / `auto` device would be refused or resolved at import)."""
+    cfg = yaml.safe_load((Path(tree) / "config.yaml").read_text())
+    for block in ("process", "train", "evaluate", "predict"):
+        if isinstance(cfg.get(block), dict):
+            cfg[block]["device"] = "cpu"
+    cfg["train"].update(batch_size=None, overwrite=False)                   # the tests assume the deployed batch sizes and no forced retraining
+    return cfg
+
+
 class Layout:
     """Imports the modules of a tree, whatever its layout (old: top-level modules, new: package `core`)."""
 
     def __init__(self, tree):
         self.tree = Path(tree).resolve()
         self.new = (self.tree / "core").is_dir()
+        if self.new and "MMWAVE_CONFIG" not in os.environ:                    # the tree's config with CPU devices (outputs/tmp_tests/cfg_tree.yaml)
+            TMP.mkdir(parents=True, exist_ok=True)
+            cpu_copy = TMP / "cfg_tree.yaml"
+            cpu_copy.write_text(yaml.safe_dump(tree_config(self.tree), sort_keys=False))
+            os.environ["MMWAVE_CONFIG"] = str(cpu_copy)
         sys.path.insert(0, str(self.tree))
         sys.path.insert(1, str(FIXTURES))
         names = dict(pre="preprocessing", fe="feature_extraction", ens="ensemble", steps="preprocessing_steps", ds="dataset", utils="utils",
@@ -82,7 +97,7 @@ class Layout:
                     setattr(self, key, importlib.import_module(f"core.{key}"))
                 except ModuleNotFoundError:
                     setattr(self, key, self.train)
-        self.config = yaml.safe_load((self.tree / "config.yaml").read_text())
+        self.config = tree_config(self.tree)
         self.weights = self.tree / "weights"
         self.reference = self.tree / "data" / "reference_predictions"
         self.roots = [Path(p) for p in self.config["data"]["roots"]]
@@ -503,6 +518,8 @@ def test_split(L):
              (runs, "readouts_fingerprint", lambda *a, **k: {}), (lopo, "_atomic_savez", lambda *a, **k: None),
              (lopo, "training_fingerprint", lambda *a, **k: {}), (runs, "file_sha256", lambda path: "none"), (lopo, "file_sha256", lambda path: "none"),
              (runs, "write_fingerprint", lambda *a, **k: None), (lopo, "write_fingerprint", lambda *a, **k: None)]
+    if hasattr(runs, "ensure_features"):
+        patch.append((runs, "ensure_features", lambda log=print: None))                       # the real features exist; nothing to process in this stubbed flow
     original = [(module, k, getattr(module, k)) for module, k, _ in patch]
     original_open_store = train.ds.open_store
     for module, k, v in patch:
@@ -601,12 +618,13 @@ def synthetic(L):
 def use_config(L, **blocks):
     """Write a config (the tree's config.yaml + the synthetic dataset + CPU devices + `blocks` {section: {key: value}}) and load it (`MMWAVE_CONFIG`)."""
     syn = synthetic(L)
-    cfg = yaml.safe_load((L.tree / "config.yaml").read_text())
+    cfg = tree_config(L.tree)
     cfg["data"]["roots"] = [str(r) for r in syn["roots"]]
     cfg["paths"]["features"] = str(syn["features"])
     cfg["split"].update(output=str(TMP / "split_default"), test_people=["te", "tf", "tg"])
     cfg["train"].update(device="cpu", seeds=2, overwrite=False)
     cfg["evaluate"].update(device="cpu")
+    cfg.setdefault("process", {})["auto"] = False                            # the synthetic recordings have no raw data: never process them
     if not blocks.pop("default_batch", False):
         for entry in cfg["models"].values():                              # the tiny test recipes use batch 8 (models.<name>.batch_size would override them)
             entry["batch_size"] = TINY_RECIPE["batch_size"]
@@ -625,7 +643,8 @@ def use_config(L, **blocks):
 
 
 def restore_config(L):
-    os.environ.pop("MMWAVE_CONFIG", None)
+    """Back to the tree's own config (with CPU devices)."""
+    os.environ["MMWAVE_CONFIG"] = str(TMP / "cfg_tree.yaml")
     importlib.reload(L.settings)
 
 
@@ -1095,11 +1114,11 @@ def test_config(L):
         "windows_changed": (dict(ensemble=lambda e: e[30].update(map_windows=2)), "ensemble.30.map_windows"),
         "batch_size_zero": (dict(models=lambda m: m["sbp-prototype-map"].update(batch_size=0)), "batch_size"),
         "unknown_key": (dict(train=dict(extra=1)), "not a known key"),
-        "missing_section": (dict(predict=None), "`predict:` is missing"),
+        "missing_roots": (dict(data=None), "data.roots"),
     }
     outcome = {}
     for tag, (change, expected) in cases.items():
-        cfg = yaml.safe_load((L.tree / "config.yaml").read_text())
+        cfg = tree_config(L.tree)
         for section, value in change.items():
             if callable(value):
                 value(cfg[section])
@@ -1245,6 +1264,80 @@ def test_compat(L):
                    dbp.channel_mask, dbp.mean_teacher_weight, dbp.mean_teacher_ema, dbp.selector_lr_multiplier, dbp.selector_quality_weight])
 
 
+# ====================================================================================================== r: usability of config.yaml and automatic preparation
+def test_usability(L):
+    """minimal YAML + defaults, typo hints, device auto / missing GPU, automatic feature processing, early checks before a long training."""
+    import shutil
+    syn = synthetic(L)
+    minimal = dict(data=dict(roots=[str(r) for r in syn["roots"]]), paths=dict(features=str(syn["features"])), split=dict(test_people=["te", "tf", "tg"]))
+    path = TMP / "cfg_min.yaml"
+    path.write_text(yaml.safe_dump(minimal))
+    os.environ["MMWAVE_CONFIG"] = str(path)
+    importlib.reload(L.settings)
+    st = L.settings
+    record("r.minimal.defaults", [st.TRAIN["models"], st.TRAIN["seeds"], st.EVALUATE["mode"], st.EVALUATE["duration"], st.PREDICT["weights_source"], st.PROCESS["auto"],
+                                  st.SPLIT_ENABLED, st.TRAIN["batch_size"], sorted(st.MODELS) == sorted(L.recipes.RECIPES), sorted(st.ENSEMBLE, key=str)])
+    record("r.minimal.paths", [st.SPLIT_DIR.name, st.TRAINED_DIR.name, st.DEPLOYED_DIR.name])
+    record("r.minimal.auto_device_is_concrete", st.TRAIN["device"] in ("cpu",) or st.TRAIN["device"].startswith("cuda:") and st.TRAIN["device"] != "cuda:0")
+
+    def refused(mod):
+        cfg = yaml.safe_load(path.read_text())
+        mod(cfg)
+        bad = TMP / "cfg_bad2.yaml"
+        bad.write_text(yaml.safe_dump(cfg))
+        os.environ["MMWAVE_CONFIG"] = str(bad)
+        try:
+            importlib.reload(st)
+            return "ACCEPTED"
+        except SystemExit as error:
+            return str(error)
+    out = {}
+    out["typo_all"] = "Did you mean 'all'" in refused(lambda c: c.update(evaluate=dict(models="allf")))
+    out["typo_key"] = "Did you mean 'seeds'" in refused(lambda c: c.update(train=dict(seeed=3)))
+    out["typo_block"] = "Did you mean 'train'" in refused(lambda c: c.update(trian={}))
+    out["typo_mode"] = "Did you mean 'split'" in refused(lambda c: c.update(evaluate=dict(mode="splitt")))
+    out["missing_folder"] = "does not exist" in refused(lambda c: c["data"].update(roots=["/nonexistent/none"]))
+    out["missing_gpu"] = "this machine has" in refused(lambda c: c.update(train=dict(device="cuda:99")))
+    out["no_test_people"] = "split.test_people" in refused(lambda c: c.update(split=dict(enabled=True)))
+    record("r.errors", out)
+    record("r.errors.all_clear", all(out.values()))
+    os.environ["MMWAVE_CONFIG"] = str(path)
+    importlib.reload(st)
+    # automatic processing of missing features (the raw data of the synthetic recording does not exist: process is stubbed)
+    runs = L.train_runs
+    calls = []
+    original = (runs.preprocessing.process_recordings, runs.loop_features.process_recordings)
+    runs.preprocessing.process_recordings = lambda recs, *a, **k: calls.append([r.name for r in recs])
+    runs.loop_features.process_recordings = lambda *a, **k: None
+    try:
+        st.PROCESS["auto"] = True
+        runs.ensure_features(lambda s: None)
+        record("r.auto_process.processes_only_the_missing_recording", calls == [["20261201_Tg_lan1"]])
+        calls.clear()
+        st.PROCESS["auto"] = False
+        _, text = captured(runs.ensure_features, runs.echo)
+        record("r.auto_process.off_reports_only", calls == [] and "process.auto is false" in text)
+    finally:
+        runs.preprocessing.process_recordings, runs.loop_features.process_recordings = original
+    # early check: a test person without any feature file (Tg only has a recording without features) stops the run before training
+    store, labels = L.ds.open_store(), L.ds.read_labels()
+    try:
+        runs.check_split(store, labels, ["pa", "pb", "pc", "pd"], ["tg"], list(L.recipes.TRAINING_ORDER))
+        record("r.check_split.test_person_without_features_stops", False)
+    except SystemExit as error:
+        record("r.check_split.test_person_without_features_stops", "feature file" in str(error))
+    try:
+        runs.check_split(store, labels, ["pa"], ["te"], list(L.recipes.TRAINING_ORDER))
+        record("r.check_split.one_train_person_stops_for_all_nine", False)
+    except SystemExit as error:
+        record("r.check_split.one_train_person_stops_for_all_nine", "read-outs" in str(error))
+    runs.check_split(store, labels, ["pa"], ["te"], ["sbp-prototype-map"])
+    record("r.check_split.one_train_person_ok_for_one_network", True)
+    # predict without a session folder
+    record("r.predict.session_dir_default_is_none", st.PREDICT["session_dir"] is None)
+    restore_config(L)
+
+
 # ====================================================================================================== main
 def compare(after_label="after", before_label="before"):
     before, after = (json.loads((OWN_TREE / f"outputs/regression/{label}.json").read_text()) for label in (before_label, after_label))
@@ -1269,7 +1362,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--tree", help="mmwave_bp tree to test (old or new layout)")
     ap.add_argument("--label", help="name of the result file outputs/regression/<label>.json (before / after / after_v2 / debug ...)")
-    ap.add_argument("--only", default="abcdefghijklmnopq", help="letters of the checks to run")
+    ap.add_argument("--only", default="abcdefghijklmnopqr", help="letters of the checks to run")
     ap.add_argument("--phat", action="store_true", help="also predict Phat 0-10 s")
     ap.add_argument("--features", help="feature folder for check h (default: data/features of the tree under test)")
     ap.add_argument("--compare", action="store_true", help="table of outputs/regression/<--before>.json vs <--after>.json")
@@ -1292,7 +1385,7 @@ def main():
     steps = dict(a=lambda: test_predict(L, cases), b=lambda: test_preprocessing(L), c=lambda: test_models(L), d=lambda: test_scores(L),
                  e=lambda: test_readouts(L), f=lambda: test_training(L), g=lambda: test_split(L), h=lambda: test_heldout(L),
                  i=lambda: test_individual(L), j=lambda: test_all_nine(L), k=lambda: test_standalone(L), l=lambda: test_predict_all(L),
-                 m=lambda: test_coverage(L), n=lambda: test_cache(L), o=lambda: test_config(L), p=lambda: test_lopo(L),
+                 m=lambda: test_coverage(L), n=lambda: test_cache(L), o=lambda: test_config(L), p=lambda: test_lopo(L), r=lambda: test_usability(L),
                  q=lambda: test_compat(L))
     timings = {}
     for letter in args.only:
@@ -1304,7 +1397,7 @@ def main():
         timings[letter] = round(time.time() - t0)
         print(f"   ({timings[letter]} s)", flush=True)
     path = out / f"{args.label}.json"
-    if path.exists() and args.only != "abcdefghijklmnopq":
+    if path.exists() and args.only != "abcdefghijklmnopqr":
         previous = json.loads(path.read_text())["results"]
         previous.update(RESULTS)
         RESULTS.clear()

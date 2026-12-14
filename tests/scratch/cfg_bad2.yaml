@@ -1,0 +1,8 @@
+data:
+  roots:
+  - /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/syn/data/5min
+  - /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/syn/data/9points
+paths:
+  features: /home/buiducnhan/Project/mmWave/delivery/mmwave_bp/tests/scratch/syn/features
+split:
+  enabled: true

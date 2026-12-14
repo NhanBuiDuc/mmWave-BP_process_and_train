@@ -1,0 +1,84 @@
+# The ONLY file you edit.  Small internal numbers (readings, feature streams, shrink factors, learning rates, augmentation) live in core/recipes.py.
+# Run:  python process.py   python train.py   python evaluate.py   python predict.py     (no arguments)
+# The file is checked when a command starts: an unknown key, an unsupported value, or a `models:` / `ensemble:` block that does not match the
+# architectures implemented in core/recipes.py stops the command with a message that names the key.
+
+data:
+  roots:                         # every folder is scanned for session folders (adc_data.bin + bp_readings.csv)
+    - /data/nas07_new/PersonalData/buiducnhan/mmWave/5min       # one 5-minute radar step per session
+    - /data/nas07_new/PersonalData/buiducnhan/mmWave/9points    # 9 radar steps (P1..P9, 4 minutes each) per session: one recording per step
+  trial_data: null               # folder with unlabelled trial_*.npz feature files (mean-teacher pool of the DBP maps); null = look in paths.features
+
+paths:                           # relative paths are relative to this folder
+  features: data/features        # process.py writes, train.py / evaluate.py read
+  models: outputs/models         # TRAINED checkpoints when split.enabled is false (all recordings)
+  lopo: outputs/lopo             # leave-one-person-out run (evaluate.mode: lopo)
+  weights: weights               # DEPLOYED checkpoints (released v8.2), read-only
+
+process:                         # python process.py : raw ADC -> features
+  device: cpu                    # torch device of the map computation (cpu is the reference)
+  threads: 8
+  overwrite: false               # true = rebuild feature files that already exist
+
+train:                           # python train.py
+  models: all                    # all | one model name (e.g. dbp-multistream-cnn) | a list of names
+                                 #   one name / list: ONLY those networks are trained (+ the 30-s teacher of a distillation model), then they are evaluated
+                                 #   all: the nine networks, the A3 / G1 read-outs (train people only), then the full report at 10 / 20 / 30 s
+  device: cuda:4                 # cpu or cuda:N (N >= 1, never GPU 0)
+  seeds: 12                      # members per architecture (all trained together in one grouped module)
+  batch_size: 16               # windows per member and step for ALL networks; null = each network's own models.<name>.batch_size (deployed: 32 maps / 16 beat)
+  seed0: 0                       # group seed: torch.manual_seed(seed0 * 7919 + seeds), numpy seed0 * 104729 + seeds (0 = the deployed weights)
+  overwrite: true               # false: a finished checkpoint is reused only if its fingerprint (recipe, people, seeds, features, labels) still matches
+                                 # true: always retrain
+
+split:                           # train / test split by PERSON (every recording of a person, from both data roots, goes to the same side)
+  enabled: true                  # true: train on the train people only, fit the read-outs inside them, test on the test people (-> split.output)
+                                 # false: train on all recordings (-> paths.models); there is no independent test then
+  train_people: rest             # rest = every person that is not a test person, or a list of names (people in neither list are not used at all)
+  test_people: [yingli, farchan, phat]
+  output: outputs/split
+
+models:                          # input window and batch of every architecture.  input_s is checked against core/recipes.py: another value is refused, because the
+                                 # network, its feature files and its checkpoint are built for that length.  batch_size = windows per member and step (32 map CNNs,
+                                 # 16 beat Transformers = the deployed recipes); changing it changes the training, so existing checkpoints become stale (retrain).
+  sbp-map-cnn-distill: {input_s: 10, teacher_s: 30, batch_size: 32}        # teacher_s: 30-s network used only while training; it is not a deployed architecture
+  sbp-prototype-map-distill: {input_s: 10, teacher_s: 30, batch_size: 32}
+  sbp-prototype-map: {input_s: 10, batch_size: 32}
+  sbp-beat-transformer-10s: {input_s: 10, batch_size: 16}
+  sbp-beat-transformer-20s: {input_s: 20, batch_size: 16}
+  dbp-multistream-cnn: {input_s: 10, batch_size: 32}
+  dbp-learned-bin-selector-cnn: {input_s: 10, batch_size: 32}
+  dbp-subbin-augmented-cnn: {input_s: 10, batch_size: 32}
+  dbp-beat-transformer-wasserstein: {input_s: 10, batch_size: 16}
+
+evaluate:                        # python evaluate.py
+  mode: split                    # split = test people from the checkpoints of split.output (never retrains)
+                                 # lopo = leave-one-person-out by retraining (hours) -> paths.lopo
+                                 # per-model = every network of the finished LOPO run in paths.lopo
+                                 # from-csv = rebuild the report of the LAST split evaluation (same `models`) from its predictions.csv (no network is run)
+  models: all                    # all | one model name (a standalone evaluation needs only that checkpoint; `all` also reports the final ensemble)
+  duration: all                  # all | 10 | 20 | 30   measurement length in seconds (not the input window of a network)
+  device: cuda:3                 # beat Transformers run here; the map CNNs run on the CPU
+  people: all                    # all | a list of test people
+  per_member: true               # one table per architecture with every member and the seed ensemble
+  per_person: true
+  overwrite: false               # true: ignore the stored network outputs and recompute
+
+predict:                         # python predict.py : blood pressure of one measurement
+  session_dir: /data/nas07_new/PersonalData/buiducnhan/mmWave/5min/20261105_Bao_lan1
+  start_s: 0                     # seconds after the start of the radar step
+  duration: all                  # all | 10 | 20 | 30
+  device: cpu
+  weights_source: deployed       # deployed = weights/ (released v8.2, all 15 people) | trained = the checkpoints made by train.py (split.output/models, or paths.models)
+
+# Final ensemble of each measurement length.  Checked against core/recipes.py (DURATIONS).  This block shows WHICH networks form the deployed
+# ensemble; it cannot select other ones: the A3 weights of the SBP maps and the G1 ridge of the DBP maps are fitted for exactly these members
+# (weights/stats.json for the deployed system; train.py fits them for a trained folder).  A different member would need its own leave-one-person-out
+# proxy networks and a new read-out fit, which this code does not do, so such a change is refused with an error.
+ensemble:
+  10: {map_windows: 1, sbp_beat_window_s: 10, sbp_beat_windows: 1, sbp_maps: [sbp-map-cnn-distill, sbp-prototype-map-distill], sbp_beat: sbp-beat-transformer-10s}
+  20: {map_windows: 2, sbp_beat_window_s: 20, sbp_beat_windows: 1, sbp_maps: [sbp-map-cnn-distill, sbp-prototype-map], sbp_beat: sbp-beat-transformer-20s}
+  30: {map_windows: 3, sbp_beat_window_s: 20, sbp_beat_windows: 2, sbp_maps: [sbp-map-cnn-distill, sbp-prototype-map], sbp_beat: sbp-beat-transformer-20s}
+  dbp: {maps: [dbp-multistream-cnn, dbp-learned-bin-selector-cnn, dbp-subbin-augmented-cnn], beat: dbp-beat-transformer-wasserstein, beat_window_s: 10}
+
+demo: false                      # true = tiny test sizes of process.py (first 30 s of Bao and Phat) and train.py (2 members, 6 steps) into outputs/demo

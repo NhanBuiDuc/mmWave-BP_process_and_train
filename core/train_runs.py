@@ -13,12 +13,47 @@ import json
 from pathlib import Path
 
 from core import dataset as ds
-from core import settings
+from core import loop_features, preprocessing, settings
 from core.lopo import train_proxy
 from core.readouts import MEMBER_LOPO_DIR, fit_fold_readouts, fit_readouts
-from core.recipes import LOPO_A3_PROXY, LOPO_PROXIES, NUM_MEMBERS, RECIPES, TRAINING_ORDER, VERSION
+from core.recipes import LOPO_A3_PROXY, LOPO_PROXIES, NUM_MEMBERS, RANGE_FFT_CHUNK_FRAMES, RECIPES, TRAINING_ORDER, VERSION
 from core.training import resolve_device, train_or_reuse
 from core.utils import echo, fingerprint_path, fingerprint_problems, file_sha256, progress, write_fingerprint
+
+
+# ====================================================================================================================== preparation before a training
+def ensure_features(log=echo):
+    """Make the feature files that are missing (`process.auto: true`, the default): every recording of `data.roots` without a feature file is processed
+    here, as `python process.py` would do it, so that `python train.py` works on a fresh machine and after new sessions were added.  A recording whose
+    adc_data.bin is incomplete is skipped with a warning.  `process.auto: false` only reports what is missing."""
+    if settings.DEMO:
+        return
+    store = ds.open_store()
+    have = set(store.sessions())
+    missing = [r for r in settings.recordings() if r.name not in have]
+    if missing and settings.PROCESS["auto"]:
+        cfg = settings.PROCESS
+        log(f"[prepare] {len(missing)} recording(s) have no feature file: running the data processing now (set process.auto: false to stop this): "
+            f"{', '.join(r.name for r in missing[:5])}{' ...' if len(missing) > 5 else ''}")
+        preprocessing.process_recordings(missing, settings.FEATURES_DIR, cfg["device"], cfg["threads"], False, None, RANGE_FFT_CHUNK_FRAMES)
+    elif missing:
+        log(f"[prepare] {len(missing)} recording(s) have no feature file and process.auto is false: they are not used ({', '.join(r.name for r in missing[:5])} ...)")
+    loop_features.process_recordings([r for r in settings.recordings() if r.name in set(ds.open_store().sessions())], settings.FEATURES_DIR, settings.PROCESS["threads"], None)
+
+
+def check_split(store, labels, train_people, test_people, names):
+    """Stop BEFORE a long training when the split cannot work: no test person has a feature file (nothing could be evaluated; some missing = warning), no
+    train person, or too few train people for the nested read-outs (all nine networks need at least two)."""
+    have = {labels.loc[s].subject for s in store.sessions() if s in labels.index}
+    silent = [p for p in test_people if p not in have]
+    if len(silent) == len(test_people):
+        raise SystemExit(f"none of the test people {silent} has a feature file, so nothing could be evaluated after the training.  Run python process.py "
+                         f"(their recordings may be incomplete: check the warnings) or change split.test_people.")
+    if silent:
+        echo(f"[check] WARNING: test people {silent} have no feature file: they are not scored (the others are)")
+    need = 2 if set(names) == set(TRAINING_ORDER) else 1
+    if len(train_people) < need:
+        raise SystemExit(f"only {len(train_people)} train people have features ({train_people}); {need} are needed" + (" for the A3 / G1 read-outs" if need == 2 else ""))
 
 
 # ====================================================================================================================== all recordings
@@ -29,6 +64,7 @@ def train_all(names, device="cpu", n_seeds=NUM_MEMBERS, out_dir=None, recipe_cha
     A finished checkpoint with the same fingerprint is reused unless `overwrite`; a stale one is refused (`train_or_reuse`).
     There is no independent test set in this mode: nothing is evaluated."""
     out_dir = Path(out_dir or settings.TRAINED_DIR)
+    ensure_features(log)
     store, labels = ds.open_store(), ds.read_labels()
     bar = progress(list(names), desc="networks", unit="network")
     for name in bar:
@@ -96,8 +132,10 @@ def train_split(device="cpu", n_seeds=NUM_MEMBERS, names=None, seed0=0, overwrit
     names = list(names or TRAINING_ORDER)
     out = split_folder()
     models = out / "models"
+    ensure_features(log)
     store, labels = ds.open_store(), ds.read_labels()
     train_people, test_people, unused = split_people(labels, store)
+    check_split(store, labels, train_people, test_people, names)
     holdout = sorted(set(test_people) | set(unused))                 # everybody the networks must not see
     out.mkdir(parents=True, exist_ok=True)
     (out / MANIFEST).write_text(json.dumps(dict(train_people=train_people, test_people=test_people, unused_people=unused), indent=1))

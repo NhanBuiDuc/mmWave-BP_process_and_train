@@ -139,3 +139,12 @@
    an edit of the YAML).  Checkpoints made before fingerprints existed have none and are refused by `evaluate.py` (it cannot show that the test people were excluded).
 8. `evaluate.py` stores the raw network outputs per recording and network (`split.output/predictions`), not per measurement length; they are valid for every `evaluate.duration`.
    An aggregated cache is not kept (it is recomputed from the stored outputs in seconds).
+
+## Final review (2026-12-14): findings in this folder
+1. The training centre `cen` (mean label of the training recordings) depends on which feature files existed when a network was trained.  Checkpoints made while `process.py`
+   was still running disagreed with each other (`build_stats`: "centre differs").  `train.py` now compares every existing checkpoint with the people / centre of the CURRENT
+   features (and the fingerprint covers the feature files), retrains stale ones, and `evaluate.py` refuses them.  Proxy files carry no such information in the old format:
+   they are adopted only if newer than all features.
+2. A read-out fit that was interrupted leaves an empty `stats.json`; it is now treated as "no read-outs" (final ensemble not evaluated, message printed) instead of a JSON error.
+3. `train.batch_size` overrides every network's batch size, `models.<name>.batch_size` is used when it is null; the batch size is part of the recipe in the fingerprint, so
+   changing it makes existing checkpoints stale.

@@ -1,31 +1,42 @@
-data:
-  roots:
-  - /data/nas07_new/PersonalData/buiducnhan/mmWave/5min
-  - /data/nas07_new/PersonalData/buiducnhan/mmWave/9points
-  trial_data: null
+split:
+  enabled: true
+  test_people:
+  - yingli
+  - farchan
+  - phat
+  train_people: rest
+train:
+  models: all
+  device: cpu
+  seeds: 12
+  seed0: 0
+  batch_size: null
+  overwrite: false
+evaluate:
+  mode: split
+  models: all
+  duration: all
+  device: cpu
+  people: all
+  per_member: true
+  per_person: true
+  overwrite: false
+predict:
+  session_dir: /data/nas07_new/PersonalData/buiducnhan/mmWave/5min/20261105_Bao_lan1
+  start_s: 0
+  duration: all
+  device: cpu
+  weights_source: deployed
+process:
+  device: cpu
+  threads: 8
+  overwrite: false
+  auto: true
 paths:
   features: data/features
   models: outputs/models
   lopo: outputs/lopo
   weights: weights
-process:
-  device: cpu
-  threads: 8
-  overwrite: false
-train:
-  models: all
-  device: cuda:3
-  seeds: 12
-  seed0: 0
-  overwrite: false
-split:
-  enabled: true
-  train_people: rest
-  test_people:
-  - yingli
-  - farchan
-  - phat
-  output: outputs/split
 models:
   sbp-map-cnn-distill:
     input_s: 10
@@ -56,15 +67,6 @@ models:
   dbp-beat-transformer-wasserstein:
     input_s: 10
     batch_size: 16
-evaluate:
-  mode: split
-  models: all
-  duration: all
-  device: cuda:3
-  people: all
-  per_member: true
-  per_person: true
-  overwrite: false
 ensemble:
   10:
     map_windows: 1

@@ -33,7 +33,7 @@ def weights_folder(which: str) -> tuple[Path, str]:
         return settings.DEPLOYED_DIR, f"DEPLOYED {settings.DEPLOYED_DIR.name}/ (released v8.2, trained on all 15 people; NOT made by train.py)"
     if which == "trained":
         folder = settings.SPLIT_DIR / "models" if settings.SPLIT_ENABLED else settings.TRAINED_DIR
-        if not (folder / "stats.json").exists():
+        if not ((folder / "stats.json").exists() and (folder / "stats.json").stat().st_size > 0):
             raise SystemExit(f"no trained checkpoints with read-outs in {folder}: run `python train.py` with train.models: all first (or set predict.weights_source: deployed)")
         how = f"train people only, test people {settings.TEST_PEOPLE} held out" if settings.SPLIT_ENABLED else "all recordings"
         return folder, f"TRAINED {folder.relative_to(settings.ROOT) if folder.is_relative_to(settings.ROOT) else folder}/ ({how}; made by train.py)"
@@ -47,7 +47,12 @@ def predict(session_dir, start_s=0, duration="all", device="cpu", weights_source
         raise SystemExit("predict.duration must be all, 10, 20 or 30")
     if str(device).startswith("cuda") and str(device) in ("cuda", "cuda:0"):
         raise SystemExit("GPU 0 is reserved: set predict.device to cpu or cuda:N with N >= 1")
+    if session_dir is None:
+        raise SystemExit("predict.session_dir is empty: set the recording folder (with adc_data.bin and frame_clock.csv) in config.yaml")
     session_dir = Path(session_dir)
+    missing = [f for f in ("adc_data.bin", "frame_clock.csv") if not (session_dir / f).exists()]
+    if missing:
+        raise SystemExit(f"predict.session_dir {session_dir} is not a recording folder: missing {missing}")
     folder, description = weights_folder(weights_source)
     first, last = preprocessing.radar_step_frames(session_dir)
     available_s = (last - first) / preprocessing.C.FS - start_s

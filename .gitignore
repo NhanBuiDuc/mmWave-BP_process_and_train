@@ -1,0 +1,12 @@
+# Whitelist: only .py .txt .yaml .md
+*
+!*/
+!*.py
+!*.txt
+!*.yaml
+!*.md
+!.gitignore
+__pycache__/
+data/
+outputs/
+weights/
